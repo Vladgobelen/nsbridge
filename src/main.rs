@@ -189,6 +189,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     || e.atom == x11.atoms.net_active_window
                             } else {
                                 e.atom == x11.atoms.net_wm_state
+                                    || e.atom == x11.atoms.wm_state
                                     || e.atom == x11.atoms.net_wm_name
                                     || e.atom == x11.atoms.wm_name
                                     || e.atom == x11.atoms.wm_class

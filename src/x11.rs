@@ -1,28 +1,5 @@
 //! X11: подключение, атомы, чтение EWMH-свойств, сборка WindowInfo,
 //! управление окнами (activate, toggle, close: minimize/unminimize).
-//!
-//! ВАЖНО:
-//! - KWin не понимает `_NET_WM_STATE_ADD _NET_WM_STATE_HIDDEN` для сворачивания.
-//!   Сворачиваем через `WM_CHANGE_STATE` (ICCCM, IconicState) — как `xdotool`.
-//! - `_NET_ACTIVE_WINDOW` может указывать на фрейм (не клиент).
-//!   Фокус определяем по `_NET_WM_STATE_FOCUSED` (на клиенте).
-//! - `subscribe_all_windows()` — подписка на `_NET_WM_STATE` всех окон
-//!   (для отслеживания сворачивания/фокуса).
-//! - `close_window()` — закрытие через `_NET_CLOSE_WINDOW` (EWMH).
-//!   Получатель — WM (root), а не приложение: WM решает, послать
-//!   `WM_DELETE_WINDOW` (мягко) или kill. Это правильный контракт:
-//!   мост не берёт на себя роль WM.
-//!
-//! Фильтр служебных окон (`is_normal_window`):
-//! - KDE (plasmashell) выставляет панели сразу несколько типов:
-//!   `DOCK`, `_KDE_NET_WM_WINDOW_TYPE_OVERRIDE`, `NORMAL`. Наличие `NORMAL`
-//!   не делает окно нормальным, если есть служебный тип.
-//! - Поэтому: если есть хоть один служебный тип (`DOCK`, `DESKTOP`,
-//!   `TOOLBAR`, `MENU`, `SPLASH`, `UTILITY`, `DIALOG`, `POPUP_MENU`,
-//!   `TOOLTIP`, `NOTIFICATION`, `COMBO`, `DROPDOWN_MENU`, KDE override) —
-//!   окно НЕ нормальное. `SKIP_TASKBAR`/`SKIP_PAGER` — тоже.
-//! - Только если служебных нет и есть `NORMAL` (или типов нет вообще,
-//!   EWMH default = NORMAL) — окно нормальное.
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -44,6 +21,7 @@ pub struct Atoms {
     pub net_wm_name: u32,
     pub wm_name: u32,
     pub wm_class: u32,
+    pub wm_state: u32,
     pub net_wm_state: u32,
     pub net_wm_state_hidden: u32,
     pub net_wm_state_focused: u32,
@@ -97,6 +75,7 @@ impl X11 {
             net_wm_name: intern(b"_NET_WM_NAME")?,
             wm_name: intern(b"WM_NAME")?,
             wm_class: intern(b"WM_CLASS")?,
+            wm_state: intern(b"WM_STATE")?,
             net_wm_state: intern(b"_NET_WM_STATE")?,
             net_wm_state_hidden: intern(b"_NET_WM_STATE_HIDDEN")?,
             net_wm_state_focused: intern(b"_NET_WM_STATE_FOCUSED")?,
@@ -123,9 +102,7 @@ impl X11 {
         Ok(Self { conn, screen_num, root, atoms })
     }
 
-    /// Подписаться на PropertyChange всех окон из _NET_CLIENT_LIST.
-    /// Нужно, чтобы ловить _NET_WM_STATE (сворачивание/фокус) каждого окна.
-    /// Идемпотентно (повторный вызов — обновляет маску, не ломает).
+    /// Подписаться на PropertyChange и StructureNotify всех окон из _NET_CLIENT_LIST.
     pub fn subscribe_all_windows(&self) -> Result<(), Box<dyn std::error::Error>> {
         let client_list = match self.conn
             .get_property(false, self.root, self.atoms.net_client_list, AtomEnum::WINDOW, 0, 1024)
@@ -138,7 +115,8 @@ impl X11 {
         for win in client_list {
             let _ = self.conn.change_window_attributes(
                 win,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
             );
         }
         let _ = self.conn.flush();
@@ -147,7 +125,7 @@ impl X11 {
 
     pub fn prop_u32(&self, win: Window, atom: u32) -> Option<u32> {
         let r = self.conn
-            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+            .get_property(false, win, atom, AtomEnum::ANY, 0, 1)
             .ok()?
             .reply()
             .ok()?;
@@ -203,7 +181,6 @@ impl X11 {
         }
     }
 
-    /// Служебные типы окон (не показывать в таскбаре, не активировать).
     fn service_types(&self) -> [u32; 14] {
         [
             self.atoms.net_wm_window_type_dock,
@@ -219,11 +196,18 @@ impl X11 {
             self.atoms.net_wm_window_type_combo,
             self.atoms.net_wm_window_type_dropdown_menu,
             self.atoms.kde_net_wm_window_type_override,
-            self.atoms.net_wm_window_type_normal, // проверяется отдельно, не в цикле
+            self.atoms.net_wm_window_type_normal,
         ]
     }
 
     fn is_normal_window(&self, win: Window) -> bool {
+        // Если WM_STATE == 0 (WithdrawnState) — окно свернуто в трей или снято с управления
+        if let Some(wm_state) = self.prop_u32(win, self.atoms.wm_state) {
+            if wm_state == 0 {
+                return false;
+            }
+        }
+
         let states = self.prop_atoms(win, self.atoms.net_wm_state);
         if states.contains(&self.atoms.net_wm_state_skip_taskbar)
             || states.contains(&self.atoms.net_wm_state_skip_pager)
@@ -233,13 +217,9 @@ impl X11 {
 
         let types = self.prop_atoms(win, self.atoms.net_wm_window_type);
         if types.is_empty() {
-            // EWMH default: нет типа = NORMAL.
             return true;
         }
 
-        // Если есть хоть один служебный тип — это не обычное окно,
-        // даже если вместе с ним выставлен NORMAL (так делает KDE
-        // для панелей: DOCK + OVERRIDE + NORMAL).
         let service = self.service_types();
         for t in &service[..13] {
             if types.contains(t) {
@@ -247,8 +227,6 @@ impl X11 {
             }
         }
 
-        // Служебных нет. Обычное — только если есть NORMAL
-        // (или типов нет, но это уже обработано выше).
         types.contains(&self.atoms.net_wm_window_type_normal)
     }
 
@@ -306,7 +284,6 @@ impl X11 {
         windows
     }
 
-    /// Сфокусировать окно (`_NET_ACTIVE_WINDOW`).
     pub fn activate_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         let ev = ClientMessageEvent::new(
             32,
@@ -324,15 +301,6 @@ impl X11 {
         Ok(())
     }
 
-    /// Закрыть окно (`_NET_CLOSE_WINDOW`, EWMH).
-    ///
-    /// Шлём ClientMessage на root (WM), а не в окно приложения:
-    /// WM решает, послать клиенту `WM_DELETE_WINDOW` (мягко, приложение
-    /// сохраняет состояние) или kill. Это правильный контракт —
-    /// мост не берёт на себя роль WM.
-    ///
-    /// Защита: служебные окна (DOCK, DESKTOP, ...) не закрываем, чтобы
-    /// случайный баг фильтра не снёс панель KDE/рабочий стол.
     pub fn close_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         if !self.is_normal_window(win) {
             return Ok(());
@@ -353,14 +321,12 @@ impl X11 {
         Ok(())
     }
 
-    /// Свернуть окно (`WM_CHANGE_STATE` → `IconicState`).
-    /// ICCCM. Как `xdotool windowminimize`.
     pub fn minimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         let ev = ClientMessageEvent::new(
             32,
             win,
             self.atoms.wm_change_state,
-            ClientMessageData::from([3u32, 0, 0, 0, 0]), // 3 = IconicState
+            ClientMessageData::from([3u32, 0, 0, 0, 0]),
         );
         self.conn.send_event(
             false,
@@ -372,13 +338,12 @@ impl X11 {
         Ok(())
     }
 
-    /// Развернуть окно: снять `_NET_WM_STATE_HIDDEN` (REMOVE = 0) + фокус.
     pub fn unminimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         let ev = ClientMessageEvent::new(
             32,
             win,
             self.atoms.net_wm_state,
-            ClientMessageData::from([0u32, self.atoms.net_wm_state_hidden, 0u32, 1u32, 0u32]), // REMOVE = 0
+            ClientMessageData::from([0u32, self.atoms.net_wm_state_hidden, 0u32, 1u32, 0u32]),
         );
         self.conn.send_event(
             false,
@@ -390,13 +355,7 @@ impl X11 {
         Ok(())
     }
 
-    /// Toggle окна:
-    /// фокус (`_NET_WM_STATE_FOCUSED`) → свернуть (`WM_CHANGE_STATE`);
-    /// не фокус → активировать (развернуть + фокус).
     pub fn toggle_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
-        // Защита: служебные окна (DOCK, DESKTOP, ...) не активируем и не
-        // сворачиваем. Если они как-то попали в groups (баг фильтра),
-        // toggle для них — no-op, чтобы не дёргать панель KDE.
         if !self.is_normal_window(win) {
             return Ok(());
         }
