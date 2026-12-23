@@ -189,8 +189,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Err(e) => return Err(format!("x11 poll_for_event: {e}").into()),
                     };
 
-                    server.lock().unwrap().accept_pending();
-
                     match ev {
                         x11rb::protocol::Event::PropertyNotify(e) => {
                             let relevant = if e.window == x11.root {
@@ -281,16 +279,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if client_has_data {
             let messages = server.lock().unwrap().read_client_messages();
             for (idx, payload) in messages {
-                eprintln!("[bridge-ipc] client[{}] -> {}", idx, payload);
+                eprintln!("[CLICK-TRACE:4-BRIDGE-RECV] client[{}] payload={}", idx, payload);
                 match serde_json::from_str::<ClientMsg>(&payload) {
                     Ok(ClientMsg::Activate { id }) => {
-                        let _ = x11.activate_window(id);
+                        let res = x11.activate_window(id);
+                        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] Activate win=0x{:x} res={:?}", id, res);
                     }
                     Ok(ClientMsg::Toggle { id }) => {
-                        let _ = x11.toggle_window(id);
+                        let res = x11.toggle_window(id);
+                        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] Toggle win=0x{:x} res={:?}", id, res);
                     }
                     Ok(ClientMsg::Close { id }) => {
-                        let _ = x11.close_window(id);
+                        let res = x11.close_window(id);
+                        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] Close win=0x{:x} res={:?}", id, res);
                     }
                     Ok(ClientMsg::Request) => {
                         prev_windows = x11.collect_windows();
