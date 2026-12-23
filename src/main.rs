@@ -2,6 +2,7 @@ mod dbus;
 mod group;
 mod icons;
 mod ipc;
+mod kbd;
 mod proc;
 mod protocol;
 mod tray;
@@ -10,9 +11,11 @@ mod x11;
 
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
 use crate::dbus::DBus;
 use crate::group::group_windows;
@@ -57,13 +60,6 @@ fn send_all(
     server.send_to(idx, &msg_tray);
 }
 
-/// Восстановить иконки для закреплённых приложений, даже если они
-/// не запущены. `pinned.json` хранит `key` (exe_path или `class:...`)
-/// и абсолютный путь к `icon.png` в кэше nsbridge. Если кэш снесён —
-/// путь битый. Здесь по `key` заново резолвим иконку через ту же
-/// логику (`icons::resolve_icon_path`), что и для живых окон, и
-/// записываем `icon.png` в тот же каталог (`store::app_dir(key)`),
-/// поэтому путь в `pinned.json` снова становится валидным.
 fn restore_pinned_icons() {
     let home = match std::env::var_os("HOME") {
         Some(h) => PathBuf::from(h),
@@ -76,49 +72,25 @@ fn restore_pinned_icons() {
     };
     let arr: Vec<serde_json::Value> = match serde_json::from_str(&content) {
         Ok(a) => a,
-        Err(_) => {
-            eprintln!("[nsbridge] pinned.json parse failed, skipping restore");
-            return;
-        }
+        Err(_) => return,
     };
-
-    let mut restored = 0usize;
-    let mut skipped = 0usize;
 
     for item in arr {
         let key = match item.get("key").and_then(|v| v.as_str()) {
             Some(k) if !k.is_empty() => k,
             _ => continue,
         };
-
-        // Уже есть в кэше — не трогаем.
         if icons::store::icon_path(key).is_some() {
-            skipped += 1;
             continue;
         }
-
         let (exe, class) = if let Some(c) = key.strip_prefix("class:") {
             ("", c)
         } else if key.starts_with("id:") {
-            // Нестабильный ключ (id окна) — восстановить нечего.
             continue;
         } else {
             (key, "")
         };
-
-        if icons::resolve_icon_path(exe, class).is_some() {
-            restored += 1;
-            eprintln!("[nsbridge] restored pinned icon: {key}");
-        } else {
-            eprintln!("[nsbridge] pinned icon not found: {key}");
-        }
-    }
-
-    if restored > 0 || skipped > 0 {
-        eprintln!(
-            "[nsbridge] pinned icons: restored {}, already cached {}",
-            restored, skipped
-        );
+        icons::resolve_icon_path(exe, class);
     }
 }
 
@@ -127,14 +99,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let x11 = X11::connect()?;
     eprintln!("[nsbridge] connected to X11, root=0x{:x}", x11.root);
+    let _ = x11.conn.change_window_attributes(
+        x11.root,
+        &ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
+    );
+    let _ = x11.conn.flush();
     let _ = x11.subscribe_all_windows();
 
-    // Восстанавливаем иконки закреплённых до того, как панель подключится
-    // и начнёт запрашивать пути.
     restore_pinned_icons();
 
-    let mut server = IpcServer::bind(socket_path())?;
+    let server = Arc::new(Mutex::new(IpcServer::bind(socket_path())?));
     eprintln!("[nsbridge] listening on {}", socket_path().display());
+
+    kbd::start_kbd_listener(Arc::clone(&server));
 
     let mut dbus_conn: Option<DBus> = match DBus::session() {
         Ok(d) => Some(d),
@@ -159,8 +137,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let mut raw_fds: Vec<RawFd> = Vec::new();
         raw_fds.push(x11_fd);
-        raw_fds.push(server.as_raw_fd());
-        let client_fds = server.client_fds();
+        raw_fds.push(server.lock().unwrap().as_raw_fd());
+
+        let client_fds = server.lock().unwrap().client_fds();
         raw_fds.extend(client_fds.iter().copied());
 
         let mut fds: Vec<PollFd> = Vec::new();
@@ -181,19 +160,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // --- accept ---
         if let Some(revents) = fds[1].revents() {
             if revents.contains(PollFlags::POLLIN) {
-                server.accept_pending();
+                let mut srv = server.lock().unwrap();
+                srv.accept_pending();
 
-                if !has_prev {
-                    prev_windows = x11.collect_windows();
-                    has_prev = true;
-                }
-                broadcast_all(&mut server, &prev_windows, &mut tray);
+                prev_windows = x11.collect_windows();
+                has_prev = true;
+                broadcast_all(&mut srv, &prev_windows, &mut tray);
             }
         }
 
         // --- X11 ---
         if let Some(revents) = fds[0].revents() {
             if revents.contains(PollFlags::POLLIN) {
+                let mut need_refresh = false;
                 loop {
                     let ev = match x11.conn.poll_for_event() {
                         Ok(Some(ev)) => ev,
@@ -201,7 +180,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         Err(e) => return Err(format!("x11 poll_for_event: {e}").into()),
                     };
 
-                    server.accept_pending();
+                    server.lock().unwrap().accept_pending();
 
                     match ev {
                         x11rb::protocol::Event::PropertyNotify(e) => {
@@ -210,30 +189,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     || e.atom == x11.atoms.net_active_window
                             } else {
                                 e.atom == x11.atoms.net_wm_state
+                                    || e.atom == x11.atoms.net_wm_name
+                                    || e.atom == x11.atoms.wm_name
+                                    || e.atom == x11.atoms.wm_class
                             };
-                            if !relevant {
-                                continue;
-                            }
-
-                            if e.window == x11.root
-                                && e.atom == x11.atoms.net_client_list
-                            {
-                                let _ = x11.subscribe_all_windows();
-                            }
-
-                            let wins = x11.collect_windows();
-                            let changed = !has_prev || windows_changed(&prev_windows, &wins);
-                            if has_prev && !changed {
-                                continue;
-                            }
-                            prev_windows = wins;
-                            has_prev = true;
-
-                            if server.clients_count() > 0 {
-                                broadcast_all(&mut server, &prev_windows, &mut tray);
+                            if relevant {
+                                if e.window == x11.root && e.atom == x11.atoms.net_client_list {
+                                    let _ = x11.subscribe_all_windows();
+                                }
+                                need_refresh = true;
                             }
                         }
+                        x11rb::protocol::Event::DestroyNotify(_)
+                        | x11rb::protocol::Event::UnmapNotify(_)
+                        | x11rb::protocol::Event::MapNotify(_) => {
+                            let _ = x11.subscribe_all_windows();
+                            need_refresh = true;
+                        }
                         _ => {}
+                    }
+                }
+
+                if need_refresh {
+                    let wins = x11.collect_windows();
+                    let changed = !has_prev || windows_changed(&prev_windows, &wins);
+                    if changed {
+                        prev_windows = wins;
+                        has_prev = true;
+                        let mut srv = server.lock().unwrap();
+                        if srv.clients_count() > 0 {
+                            broadcast_all(&mut srv, &prev_windows, &mut tray);
+                        }
                     }
                 }
             }
@@ -248,17 +234,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     tray_changed = true;
                 }
             }
-            if tray_changed && server.clients_count() > 0 {
-                let tray_items = tray.snapshot();
-                let msg = encode_tray(&tray_items);
-                server.broadcast(&msg);
+            if tray_changed {
+                let mut srv = server.lock().unwrap();
+                if srv.clients_count() > 0 {
+                    let tray_items = tray.snapshot();
+                    let msg = encode_tray(&tray_items);
+                    srv.broadcast(&msg);
+                }
             }
         }
 
         // --- clients ---
         let mut client_has_data = false;
         let client_start = 2;
-        let client_end = client_start + server.client_fds().len();
+        let mut srv = server.lock().unwrap();
+        let client_end = client_start + srv.client_fds().len();
+
         for i in client_start..client_end {
             if i >= fds.len() {
                 break;
@@ -270,8 +261,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
         if client_has_data {
-            let messages = server.read_client_messages();
+            let messages = srv.read_client_messages();
             for (idx, payload) in messages {
                 match serde_json::from_str::<ClientMsg>(&payload) {
                     Ok(ClientMsg::Activate { id }) => {
@@ -280,12 +272,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(ClientMsg::Toggle { id }) => {
                         let _ = x11.toggle_window(id);
                     }
+                    Ok(ClientMsg::Close { id }) => {
+                        let _ = x11.close_window(id);
+                    }
                     Ok(ClientMsg::Request) => {
-                        if !has_prev {
-                            prev_windows = x11.collect_windows();
-                            has_prev = true;
-                        }
-                        send_all(&mut server, idx, &prev_windows, &mut tray);
+                        prev_windows = x11.collect_windows();
+                        has_prev = true;
+                        send_all(&mut srv, idx, &prev_windows, &mut tray);
                     }
                     Ok(ClientMsg::TrayClick { dest, path, button, x, y }) => {
                         if let Some(dbus) = dbus_conn.as_mut() {

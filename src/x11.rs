@@ -1,5 +1,5 @@
 //! X11: подключение, атомы, чтение EWMH-свойств, сборка WindowInfo,
-//! управление окнами (activate, toggle: minimize/unminimize).
+//! управление окнами (activate, toggle, close: minimize/unminimize).
 //!
 //! ВАЖНО:
 //! - KWin не понимает `_NET_WM_STATE_ADD _NET_WM_STATE_HIDDEN` для сворачивания.
@@ -8,6 +8,10 @@
 //!   Фокус определяем по `_NET_WM_STATE_FOCUSED` (на клиенте).
 //! - `subscribe_all_windows()` — подписка на `_NET_WM_STATE` всех окон
 //!   (для отслеживания сворачивания/фокуса).
+//! - `close_window()` — закрытие через `_NET_CLOSE_WINDOW` (EWMH).
+//!   Получатель — WM (root), а не приложение: WM решает, послать
+//!   `WM_DELETE_WINDOW` (мягко) или kill. Это правильный контракт:
+//!   мост не берёт на себя роль WM.
 //!
 //! Фильтр служебных окон (`is_normal_window`):
 //! - KDE (plasmashell) выставляет панели сразу несколько типов:
@@ -35,6 +39,7 @@ use crate::window::{BinaryKind, WindowInfo};
 pub struct Atoms {
     pub net_client_list: u32,
     pub net_active_window: u32,
+    pub net_close_window: u32,
     pub net_wm_pid: u32,
     pub net_wm_name: u32,
     pub wm_name: u32,
@@ -87,6 +92,7 @@ impl X11 {
         let atoms = Atoms {
             net_client_list: intern(b"_NET_CLIENT_LIST")?,
             net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
+            net_close_window: intern(b"_NET_CLOSE_WINDOW")?,
             net_wm_pid: intern(b"_NET_WM_PID")?,
             net_wm_name: intern(b"_NET_WM_NAME")?,
             wm_name: intern(b"WM_NAME")?,
@@ -306,6 +312,35 @@ impl X11 {
             32,
             win,
             self.atoms.net_active_window,
+            ClientMessageData::from([1u32, x11rb::CURRENT_TIME, 0, 0, 0]),
+        );
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Закрыть окно (`_NET_CLOSE_WINDOW`, EWMH).
+    ///
+    /// Шлём ClientMessage на root (WM), а не в окно приложения:
+    /// WM решает, послать клиенту `WM_DELETE_WINDOW` (мягко, приложение
+    /// сохраняет состояние) или kill. Это правильный контракт —
+    /// мост не берёт на себя роль WM.
+    ///
+    /// Защита: служебные окна (DOCK, DESKTOP, ...) не закрываем, чтобы
+    /// случайный баг фильтра не снёс панель KDE/рабочий стол.
+    pub fn close_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.is_normal_window(win) {
+            return Ok(());
+        }
+        let ev = ClientMessageEvent::new(
+            32,
+            win,
+            self.atoms.net_close_window,
             ClientMessageData::from([1u32, x11rb::CURRENT_TIME, 0, 0, 0]),
         );
         self.conn.send_event(

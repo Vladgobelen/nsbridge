@@ -37,12 +37,21 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
         return Some(p);
     }
 
-    // Wine/PE — извлекаем иконку из .exe (как раньше).
+    // Wine/PE — извлекаем иконку из .exe.
     if exe_path.to_lowercase().ends_with(".exe") {
         if let Some(i) = exe::extract_from_exe(Path::new(exe_path)) {
             return normalize_and_save(key, &i.rgba, i.width, i.height);
         }
         return None;
+    }
+
+    // AppImage — извлекаем .DirIcon (или png/svg из корня точки монтирования).
+    if exe_path.to_lowercase().ends_with(".appimage") {
+        if let Some(mount_dir) = crate::proc::find_appimage_mount_dir(exe_path) {
+            if let Some((rgba, w, h)) = extract_from_appimage_mount(&mount_dir) {
+                return normalize_and_save(key, &rgba, w, h);
+            }
+        }
     }
 
     // Стандартный путь: resolver (desktop / class / exe stem) -> файл.
@@ -52,6 +61,52 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+fn extract_from_appimage_mount(mount_dir: &Path) -> Option<(Vec<u8>, usize, usize)> {
+    // 1. Стандартный .DirIcon (может быть симлинком на .png или .svg)
+    let dir_icon = mount_dir.join(".DirIcon");
+    if let Ok(resolved) = std::fs::canonicalize(&dir_icon) {
+        if let Some(decoded) = decode_any(&resolved) {
+            return Some(decoded);
+        }
+    } else if dir_icon.exists() {
+        if let Some(decoded) = decode_any(&dir_icon) {
+            return Some(decoded);
+        }
+    }
+
+    // 2. Ищем любой .png или .svg в корне смонтированного AppImage
+    if let Ok(entries) = std::fs::read_dir(mount_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg") {
+                if let Some(decoded) = decode_any(&p) {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn decode_any(path: &Path) -> Option<(Vec<u8>, usize, usize)> {
+    if let Some(res) = decode_by_ext(path) {
+        return Some(res);
+    }
+    // Для .DirIcon без расширения пробуем PNG, затем SVG
+    if let Some(i) = png::decode(path) {
+        return Some((i.rgba, i.width, i.height));
+    }
+    if let Some(i) = svg::decode(path, ICON_CACHE_SIZE) {
+        return Some((i.rgba, i.width, i.height));
+    }
     None
 }
 

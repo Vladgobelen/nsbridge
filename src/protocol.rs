@@ -4,6 +4,7 @@
 //!   {"type":"request"}
 //!   {"type":"toggle","id":N}
 //!   {"type":"activate","id":N}
+//!   {"type":"close","id":N}
 //!   {"type":"tray_click","dest":":1.42","path":"/org/kind/StatusNotifierItem","button":1,"x":5,"y":5}
 //!
 //! nsbridge → клиент (JSON):
@@ -25,6 +26,7 @@ pub enum ClientMsg {
     Request,
     Toggle { id: u32 },
     Activate { id: u32 },
+    Close { id: u32 },
     TrayClick {
         dest: String,
         path: String,
