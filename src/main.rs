@@ -139,6 +139,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         raw_fds.push(x11_fd);
         raw_fds.push(server.lock().unwrap().as_raw_fd());
 
+        let dbus_idx = if let Some(dbus) = dbus_conn.as_ref() {
+            let idx = raw_fds.len();
+            raw_fds.push(dbus.as_raw_fd());
+            Some(idx)
+        } else {
+            None
+        };
+
+        let client_start = raw_fds.len();
         let client_fds = server.lock().unwrap().client_fds();
         raw_fds.extend(client_fds.iter().copied());
 
@@ -228,28 +237,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         // --- D-Bus ---
         if let Some(dbus) = dbus_conn.as_mut() {
-            let msgs = dbus.poll_messages();
-            let mut tray_changed = false;
-            for msg in &msgs {
-                if tray.handle_message(dbus, msg) {
-                    tray_changed = true;
+            let dbus_ready = dbus_idx
+                .and_then(|idx| fds.get(idx))
+                .and_then(|fd| fd.revents())
+                .map(|r| r.contains(PollFlags::POLLIN))
+                .unwrap_or(false);
+
+            if dbus_ready {
+                let msgs = dbus.poll_messages();
+                let mut tray_changed = false;
+                for msg in &msgs {
+                    if tray.handle_message(dbus, msg) {
+                        tray_changed = true;
+                    }
                 }
-            }
-            if tray_changed {
-                let mut srv = server.lock().unwrap();
-                if srv.clients_count() > 0 {
-                    let tray_items = tray.snapshot();
-                    let msg = encode_tray(&tray_items);
-                    srv.broadcast(&msg);
+                if tray_changed {
+                    let mut srv = server.lock().unwrap();
+                    if srv.clients_count() > 0 {
+                        let tray_items = tray.snapshot();
+                        let msg = encode_tray(&tray_items);
+                        srv.broadcast(&msg);
+                    }
                 }
             }
         }
 
         // --- clients ---
         let mut client_has_data = false;
-        let client_start = 2;
-        let mut srv = server.lock().unwrap();
-        let client_end = client_start + srv.client_fds().len();
+        let client_end = client_start + client_fds.len();
 
         for i in client_start..client_end {
             if i >= fds.len() {
@@ -264,8 +279,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if client_has_data {
-            let messages = srv.read_client_messages();
+            let messages = server.lock().unwrap().read_client_messages();
             for (idx, payload) in messages {
+                eprintln!("[bridge-ipc] client[{}] -> {}", idx, payload);
                 match serde_json::from_str::<ClientMsg>(&payload) {
                     Ok(ClientMsg::Activate { id }) => {
                         let _ = x11.activate_window(id);
@@ -279,6 +295,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(ClientMsg::Request) => {
                         prev_windows = x11.collect_windows();
                         has_prev = true;
+                        let mut srv = server.lock().unwrap();
                         send_all(&mut srv, idx, &prev_windows, &mut tray);
                     }
                     Ok(ClientMsg::TrayClick { dest, path, button, x, y }) => {

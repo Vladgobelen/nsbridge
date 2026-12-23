@@ -102,7 +102,6 @@ impl X11 {
         Ok(Self { conn, screen_num, root, atoms })
     }
 
-    /// Подписаться на PropertyChange и StructureNotify всех окон из _NET_CLIENT_LIST.
     pub fn subscribe_all_windows(&self) -> Result<(), Box<dyn std::error::Error>> {
         let client_list = match self.conn
             .get_property(false, self.root, self.atoms.net_client_list, AtomEnum::WINDOW, 0, 1024)
@@ -201,7 +200,6 @@ impl X11 {
     }
 
     fn is_normal_window(&self, win: Window) -> bool {
-        // Если WM_STATE == 0 (WithdrawnState) — окно свернуто в трей или снято с управления
         if let Some(wm_state) = self.prop_u32(win, self.atoms.wm_state) {
             if wm_state == 0 {
                 return false;
@@ -285,6 +283,7 @@ impl X11 {
     }
 
     pub fn activate_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
+        eprintln!("[bridge-act] activate_window win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -303,8 +302,10 @@ impl X11 {
 
     pub fn close_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         if !self.is_normal_window(win) {
+            eprintln!("[bridge-act] close_window ignored (not normal) win=0x{:x}", win);
             return Ok(());
         }
+        eprintln!("[bridge-act] close_window win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -322,6 +323,7 @@ impl X11 {
     }
 
     pub fn minimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
+        eprintln!("[bridge-act] minimize_window win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -339,6 +341,7 @@ impl X11 {
     }
 
     pub fn unminimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
+        eprintln!("[bridge-act] unminimize_window win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -356,14 +359,24 @@ impl X11 {
     }
 
     pub fn toggle_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.is_normal_window(win) {
+        let normal = self.is_normal_window(win);
+        let states = self.prop_atoms(win, self.atoms.net_wm_state);
+        let is_active = states.contains(&self.atoms.net_wm_state_focused);
+        let is_hidden = states.contains(&self.atoms.net_wm_state_hidden);
+        let wm_state = self.prop_u32(win, self.atoms.wm_state);
+        let (_, class) = self.prop_wm_class(win);
+        let title = self.prop_string(win, self.atoms.net_wm_name).unwrap_or_default();
+
+        eprintln!(
+            "[bridge-act] toggle_window win=0x{:x} class='{}' title='{}' normal={} active={} hidden={} wm_state={:?}",
+            win, class, title, normal, is_active, is_hidden, wm_state
+        );
+
+        if !normal {
             return Ok(());
         }
 
-        let states = self.prop_atoms(win, self.atoms.net_wm_state);
-        let is_active = states.contains(&self.atoms.net_wm_state_focused);
-
-        if is_active {
+        if is_active && !is_hidden {
             self.minimize_window(win)?;
         } else {
             self.activate_window(win)?;
