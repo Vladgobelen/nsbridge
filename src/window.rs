@@ -11,6 +11,7 @@ pub enum BinaryKind {
     Unknown,
 }
 
+#[allow(dead_code)]
 impl BinaryKind {
     pub fn as_str(&self) -> &'static str {
         match self {
