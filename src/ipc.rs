@@ -1,183 +1,195 @@
-//! Unix-сокет-сервер для nsbridge.
-//!
-//! Клиенты (панель, виджеты) подключаются, читают группы, шлют команды.
-//! nsbridge рассылает всем клиентам новые снимки при изменениях.
-//!
-//! ВАЖНО: мёртвые клиенты (EOF при чтении или ошибка при записи) сразу
-//! удаляются из списка. Иначе при частых переподключениях панели они
-//! накапливаются, broadcast пишет в них, получает BrokenPipe, а новые
-//! клиенты (только что подключившиеся) могут быть ошибочно удалены
-//! при очистке "мёртвых" индексов.
-
-use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-
-use crate::protocol;
+use std::time::{Duration, Instant};
 
 pub fn socket_path() -> PathBuf {
-    let uid = nix::unistd::getuid();
-    PathBuf::from(format!("/run/user/{}/nsbridge.sock", uid))
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        PathBuf::from(dir).join("nsbridge.sock")
+    } else {
+        PathBuf::from("/tmp/nsbridge.sock")
+    }
 }
 
-struct Client {
+struct ClientConn {
     stream: UnixStream,
-    buffer: Vec<u8>,
+    read_buf: Vec<u8>,
+}
+
+fn encode_frame(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+fn write_all_reliable(stream: &mut UnixStream, mut data: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "socket closed"));
+            }
+            Ok(n) => {
+                data = &data[n..];
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "socket write timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub struct IpcServer {
-    listener: UnixListener,
     path: PathBuf,
-    clients: Vec<Client>,
+    listener: UnixListener,
+    clients: Vec<ClientConn>,
 }
 
 impl IpcServer {
-    pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
+    pub fn bind<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = path.as_ref();
         if path.exists() {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        let listener = UnixListener::bind(&path)?;
+        let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
+            path: path.to_path_buf(),
             listener,
-            path,
             clients: Vec::new(),
         })
     }
 
-    pub fn accept_pending(&mut self) {
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(true);
-                    eprintln!("[nsbridge] client connected (total {})", self.clients.len() + 1);
-                    self.clients.push(Client {
-                        stream,
-                        buffer: Vec::new(),
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    eprintln!("[nsbridge] accept error: {e}");
-                    break;
-                }
-            }
-        }
+    pub fn as_raw_fd(&self) -> i32 {
+        self.listener.as_raw_fd()
     }
 
-    pub fn broadcast(&mut self, msg: &str) {
-        let mut dead = Vec::new();
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            if let Err(e) = protocol::write_frame(&mut client.stream, msg) {
-                match e.kind() {
-                    io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::WriteZero => {
-                        dead.push(i);
-                    }
-                    _ => {
-                        eprintln!("[nsbridge] write error to client {i}: {e}");
-                        dead.push(i);
-                    }
-                }
-            }
-        }
-        for i in dead.into_iter().rev() {
-            let _ = self.clients.remove(i);
-            eprintln!("[nsbridge] client disconnected (after broadcast), total {}", self.clients.len());
-        }
+    pub fn client_fds(&self) -> Vec<i32> {
+        self.clients.iter().map(|c| c.stream.as_raw_fd()).collect()
     }
 
     pub fn clients_count(&self) -> usize {
         self.clients.len()
     }
 
-    /// fd всех клиентов (для `poll` в `main.rs`).
-    /// Порядок соответствует `clients` (индекс 0..N).
-    pub fn client_fds(&self) -> Vec<RawFd> {
-        self.clients
-            .iter()
-            .map(|c| c.stream.as_raw_fd())
-            .collect()
-    }
-
-    /// Прочитать команды от клиентов. Возвращает список `(index, payload)`.
-    /// Если клиент отключился (EOF), он удаляется из списка.
-    pub fn read_client_messages(&mut self) -> Vec<(usize, String)> {
-        let mut messages = Vec::new();
-        let mut dead = Vec::new();
-
-        for (i, client) in self.clients.iter_mut().enumerate() {
-            let mut temp = [0u8; 4096];
-            let mut is_eof = false;
-            loop {
-                match client.stream.read(&mut temp) {
-                    Ok(0) => {
-                        is_eof = true;
-                        break;
-                    }
-                    Ok(n) => client.buffer.extend_from_slice(&temp[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => {
-                        eprintln!("[nsbridge] read error client {i}: {e}");
-                        is_eof = true;
-                        break;
-                    }
+    pub fn accept_pending(&mut self) -> Vec<usize> {
+        let mut new_indices = Vec::new();
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    let idx = self.clients.len();
+                    self.clients.push(ClientConn {
+                        stream,
+                        read_buf: Vec::with_capacity(1024),
+                    });
+                    new_indices.push(idx);
                 }
-            }
-
-            if is_eof {
-                dead.push(i);
-                continue;
-            }
-
-            let mut offset = 0;
-            while client.buffer.len() - offset >= 4 {
-                let len = u32::from_be_bytes([
-                    client.buffer[offset],
-                    client.buffer[offset + 1],
-                    client.buffer[offset + 2],
-                    client.buffer[offset + 3],
-                ]) as usize;
-                if client.buffer.len() - offset - 4 < len {
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    eprintln!("[nsbridge] accept error: {e}");
                     break;
                 }
-                let payload = client.buffer[offset + 4..offset + 4 + len].to_vec();
-                messages.push((i, String::from_utf8_lossy(&payload).to_string()));
-                offset += 4 + len;
-            }
-            if offset > 0 {
-                client.buffer.drain(..offset);
             }
         }
-
-        for i in dead.into_iter().rev() {
-            let _ = self.clients.remove(i);
-            eprintln!("[nsbridge] client disconnected (after read), total {}", self.clients.len());
-        }
-
-        messages
+        new_indices
     }
 
-    pub fn send_to(&mut self, index: usize, msg: &str) {
-        if let Some(client) = self.clients.get_mut(index) {
-            if let Err(e) = protocol::write_frame(&mut client.stream, msg) {
-                eprintln!("[nsbridge] send_to client {index} error: {e}, removing");
-                self.clients.remove(index);
-                eprintln!("[nsbridge] client disconnected (after send_to), total {}", self.clients.len());
+    pub fn send_to(&mut self, idx: usize, payload: &str) {
+        if idx >= self.clients.len() {
+            return;
+        }
+        let frame = encode_frame(payload);
+        if let Err(e) = write_all_reliable(&mut self.clients[idx].stream, &frame) {
+            eprintln!("[nsbridge] write error to client {}: {e}", idx);
+            self.clients.remove(idx);
+        }
+    }
+
+    pub fn broadcast(&mut self, payload: &str) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let frame = encode_frame(payload);
+        let mut i = 0;
+        while i < self.clients.len() {
+            match write_all_reliable(&mut self.clients[i].stream, &frame) {
+                Ok(()) => i += 1,
+                Err(e) => {
+                    eprintln!("[nsbridge] write error to client {}: {e}", i);
+                    self.clients.remove(i);
+                }
             }
         }
     }
-}
 
-impl AsRawFd for IpcServer {
-    fn as_raw_fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
+    pub fn read_client_messages(&mut self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut i = 0;
+
+        while i < self.clients.len() {
+            let mut disconnected = false;
+            loop {
+                match self.clients[i].stream.read(&mut tmp) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.clients[i].read_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        eprintln!("[nsbridge] read error from client {}: {e}", i);
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+
+            let buf = &mut self.clients[i].read_buf;
+            while buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > 1024 * 1024 {
+                    disconnected = true;
+                    break;
+                }
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let payload = buf[4..4 + len].to_vec();
+                buf.drain(..4 + len);
+
+                if let Ok(text) = String::from_utf8(payload) {
+                    out.push((i, text));
+                }
+            }
+
+            if disconnected {
+                self.clients.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        out
     }
 }
 
