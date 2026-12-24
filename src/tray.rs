@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use zbus::message::Message;
+
 use crate::dbus::watcher::{self, IconPixmapData, TrayItem, Watcher};
 use crate::dbus::DBus;
 use crate::icons;
@@ -29,7 +31,11 @@ impl TrayState {
         }
     }
 
-    pub fn subscribe(&mut self, dbus: &mut DBus) -> Result<(), String> {
+    pub fn clear_icon_cache(&mut self) {
+        self.icon_cache.clear();
+    }
+
+    pub fn subscribe(&mut self, dbus: &DBus) -> Result<(), String> {
         eprintln!("[dbus][tray] subscribing...");
         self.watcher.subscribe(dbus)?;
         eprintln!(
@@ -39,15 +45,12 @@ impl TrayState {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn is_loaded(&self) -> bool {
         self.watcher.is_loaded()
     }
 
-    pub fn handle_message(
-        &mut self,
-        dbus: &mut DBus,
-        msg: &rustbus::message_builder::MarshalledMessage,
-    ) -> bool {
+    pub fn handle_message(&mut self, dbus: &DBus, msg: &Message) -> bool {
         match self.watcher.classify(msg) {
             None => false,
             Some(watcher::ReloadKind::List) => {
@@ -96,8 +99,6 @@ impl TrayState {
     }
 
     pub fn snapshot(&mut self) -> Vec<TrayOut> {
-        // Клонируем items, чтобы не держать immutable borrow на self.watcher,
-        // пока resolve_icon мутирует self (icon_cache).
         let items: Vec<TrayItem> = self.watcher.items().to_vec();
         let mut out = Vec::with_capacity(items.len());
         for it in &items {
@@ -115,7 +116,6 @@ impl TrayState {
     }
 
     fn resolve_icon(&mut self, it: &TrayItem) -> Option<String> {
-        // 1. IconName (файл).
         if !it.icon_name.is_empty() {
             if let Some(cached) = self.icon_cache.get(&it.icon_name) {
                 return cached.clone();
@@ -129,7 +129,6 @@ impl TrayState {
             }
         }
 
-        // 2. IconPixmap (raw ARGB) → сохранить в кеш, вернуть путь.
         if let Some(pix) = &it.icon_pixmap {
             let key = pixmap_key(it);
             if let Some(cached) = self.icon_cache.get(&key) {
@@ -145,7 +144,7 @@ impl TrayState {
 
     pub fn activate(
         &self,
-        dbus: &mut DBus,
+        dbus: &DBus,
         dest: &str,
         path: &str,
         button: u8,
@@ -161,8 +160,6 @@ impl TrayState {
     }
 }
 
-/// Ключ кеша для IconPixmap. `title` стабильнее `dest` (dest меняется
-/// при перезапуске приложения). Если `title` пустой — fallback на `path`.
 fn pixmap_key(it: &TrayItem) -> String {
     if !it.title.is_empty() {
         format!("pixmap:{}", it.title)
@@ -171,7 +168,6 @@ fn pixmap_key(it: &TrayItem) -> String {
     }
 }
 
-/// ARGB32 (A, R, G, B) → RGBA.
 fn argb_to_rgba(argb: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(argb.len());
     for chunk in argb.chunks(4) {
@@ -184,7 +180,6 @@ fn argb_to_rgba(argb: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Сохранить IconPixmap в кеш nsbridge (нормализованный 64×64 PNG).
 fn save_pixmap_icon(key: &str, pix: &IconPixmapData) -> Option<String> {
     if pix.width <= 0 || pix.height <= 0 {
         return None;
@@ -202,7 +197,11 @@ fn save_pixmap_icon(key: &str, pix: &IconPixmapData) -> Option<String> {
             target,
         )
     };
-    let saved =
-        icons::store::save_icon_rgba(key, icons::ICON_CACHE_SIZE, icons::ICON_CACHE_SIZE, &normalized);
+    let saved = icons::store::save_icon_rgba(
+        key,
+        icons::ICON_CACHE_SIZE,
+        icons::ICON_CACHE_SIZE,
+        &normalized,
+    );
     saved.map(|p| p.to_string_lossy().to_string())
 }

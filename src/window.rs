@@ -45,6 +45,7 @@ pub struct WindowInfo {
     pub icon_path: Option<String>,
 }
 
+#[allow(dead_code)]
 impl WindowInfo {
     /// Стабильный ключ для группировки (наш «AppId»).
     pub fn app_key(&self) -> String {

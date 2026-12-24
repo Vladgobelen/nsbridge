@@ -1,48 +1,128 @@
-//! Поиск иконок по стандарту Freedesktop.
-//!
-//! Имя иконки берём из `.desktop` (`Icon=`), если есть. Если нет —
-//! пробуем `class` окна и basename `exe_path`. Сам файл иконки ищем
-//! через `freedesktop-icons`, который читает `index.theme`, ходит по
-//! `Inherits` и гарантированно доходит до `hicolor`.
+//! Поиск иконок по стандарту Freedesktop с ленивым индексом `.desktop`-файлов.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use freedesktop_icons::lookup;
 
-/// Найти имя иконки (`Icon=`) в `.desktop` по `exe_path` или `class`.
-/// Пропускает `.desktop` с пустым `Icon=`.
-fn find_icon_name(exe_path: &str, class: &str) -> Option<String> {
-    let search_dirs = vec![
-        PathBuf::from("/usr/share/applications"),
-        dirs_home().join(".local/share/applications"),
-        dirs_home().join(".local/share/applications/wine/Programs"),
-    ];
+static CURRENT_ICON_THEME: RwLock<Option<String>> = RwLock::new(None);
+static DESKTOP_INDEX: RwLock<Option<DesktopIndex>> = RwLock::new(None);
 
-    for dir in search_dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
-                    continue;
-                }
-                if let Some((icon, exec)) = parse_desktop(&path) {
-                    if icon.is_empty() {
-                        continue;
-                    }
-                    if !exec.is_empty() && !exe_path.is_empty() {
-                        if exec == exe_path || exe_path.contains(&exec) {
-                            return Some(icon);
-                        }
-                    }
-                    if !class.is_empty() && icon.to_lowercase() == class.to_lowercase() {
-                        return Some(icon);
+#[derive(Default)]
+struct DesktopIndex {
+    by_exec_full: HashMap<String, String>,
+    by_exec_base: HashMap<String, String>,
+    by_icon_lower: HashMap<String, String>,
+}
+
+impl DesktopIndex {
+    fn build() -> Self {
+        let mut idx = Self::default();
+        let search_dirs = [
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/usr/local/share/applications"),
+            dirs_home().join(".local/share/applications"),
+            dirs_home().join(".local/share/applications/wine/Programs"),
+        ];
+
+        for dir in search_dirs {
+            idx.scan_dir(&dir, 0);
+        }
+        idx
+    }
+
+    fn scan_dir(&mut self, dir: &Path, depth: usize) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                self.scan_dir(&path, depth + 1);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some((icon, exec)) = parse_desktop(&path) else {
+                continue;
+            };
+            if icon.is_empty() {
+                continue;
+            }
+            self.by_icon_lower
+                .entry(icon.to_lowercase())
+                .or_insert_with(|| icon.clone());
+
+            if !exec.is_empty() {
+                self.by_exec_full
+                    .entry(exec.clone())
+                    .or_insert_with(|| icon.clone());
+                if let Some(base) = Path::new(&exec).file_name().and_then(|s| s.to_str()) {
+                    if !base.is_empty() {
+                        self.by_exec_base
+                            .entry(base.to_lowercase())
+                            .or_insert_with(|| icon.clone());
                     }
                 }
             }
         }
     }
 
-    None
+    fn lookup(&self, exe_path: &str, class: &str) -> Option<String> {
+        if !exe_path.is_empty() {
+            if let Some(icon) = self.by_exec_full.get(exe_path) {
+                return Some(icon.clone());
+            }
+            if let Some(base) = Path::new(exe_path).file_name().and_then(|s| s.to_str()) {
+                if let Some(icon) = self.by_exec_base.get(&base.to_lowercase()) {
+                    return Some(icon.clone());
+                }
+            }
+        }
+        if !class.is_empty() {
+            if let Some(icon) = self.by_icon_lower.get(&class.to_lowercase()) {
+                return Some(icon.clone());
+            }
+        }
+        None
+    }
+}
+
+pub fn set_icon_theme(theme: Option<String>) {
+    if let Ok(mut guard) = CURRENT_ICON_THEME.write() {
+        *guard = theme;
+    }
+    invalidate_index();
+}
+
+pub fn invalidate_index() {
+    if let Ok(mut guard) = DESKTOP_INDEX.write() {
+        *guard = None;
+    }
+}
+
+fn current_icon_theme() -> Option<String> {
+    CURRENT_ICON_THEME.read().ok().and_then(|g| g.clone())
+}
+
+fn find_icon_name(exe_path: &str, class: &str) -> Option<String> {
+    if let Ok(guard) = DESKTOP_INDEX.read() {
+        if let Some(idx) = guard.as_ref() {
+            return idx.lookup(exe_path, class);
+        }
+    }
+
+    let built = DesktopIndex::build();
+    let res = built.lookup(exe_path, class);
+    if let Ok(mut guard) = DESKTOP_INDEX.write() {
+        *guard = Some(built);
+    }
+    res
 }
 
 fn parse_desktop(path: &Path) -> Option<(String, String)> {
@@ -66,17 +146,24 @@ fn parse_desktop(path: &Path) -> Option<(String, String)> {
     }
 }
 
-/// Найти файл иконки по имени через `freedesktop-icons`.
-/// Размер 64 — под `ICON_CACHE_SIZE`. Кэш включён: повторные вызовы
-/// для того же имени не будут заново обходить директории.
 pub fn find_icon_path(icon_name: &str) -> Option<PathBuf> {
     if icon_name.is_empty() {
         return None;
     }
-    lookup(icon_name)
-        .with_size(64)
-        .with_cache()
-        .find()
+    let p = Path::new(icon_name);
+    if p.is_absolute() && p.exists() {
+        return Some(p.to_path_buf());
+    }
+
+    if let Some(theme) = current_icon_theme() {
+        if !theme.is_empty() {
+            if let Some(found) = lookup(icon_name).with_theme(&theme).with_size(64).find() {
+                return Some(found);
+            }
+        }
+    }
+
+    lookup(icon_name).with_size(64).find()
 }
 
 fn dirs_home() -> PathBuf {
@@ -85,27 +172,19 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-/// Главная точка входа: `exe_path` + `class` → путь к файлу иконки.
-/// Порядок кандидатов:
-/// 1. `Icon=` из `.desktop` (если найден и непустой).
-/// 2. `class` как имя иконки.
-/// 3. basename `exe_path` (без расширения).
 pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
-    // 1. .desktop -> Icon= -> lookup.
     if let Some(icon_name) = find_icon_name(exe_path, class) {
         if let Some(p) = find_icon_path(&icon_name) {
             return Some(p);
         }
     }
 
-    // 2. class напрямую (mpv -> mpv).
     if !class.is_empty() {
         if let Some(p) = find_icon_path(class) {
             return Some(p);
         }
     }
 
-    // 3. basename exe (mpv для /usr/bin/mpv).
     if !exe_path.is_empty() {
         if let Some(base) = Path::new(exe_path).file_stem().and_then(|s| s.to_str()) {
             if base.to_lowercase() != class.to_lowercase() {

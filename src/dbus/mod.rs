@@ -1,153 +1,151 @@
-//! Низкоуровневый D-Bus-клиент для nsbridge.
+//! Низкоуровневый D-Bus-клиент для nsbridge на базе `zbus` 6 (100% safe Rust).
 
 pub mod watcher;
 
-use std::os::fd::{AsRawFd, RawFd};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
 
-use rustbus::connection::ll_conn::force_finish_on_error;
-use rustbus::connection::Timeout;
-use rustbus::message_builder::MarshalledMessage;
-use rustbus::{MessageBuilder, RpcConn};
+use zbus::message::Message;
+use zbus::{block_on, Connection, MessageStream, ObjectPath, OwnedVariant};
 
 pub struct DBus {
-    conn: RpcConn,
+    conn: Connection,
+    notify_rx: UnixStream,
+    queue: Arc<Mutex<VecDeque<Message>>>,
 }
 
 impl DBus {
     pub fn session() -> Result<Self, String> {
-        let conn = RpcConn::session_conn(Timeout::Infinite)
+        let conn = block_on(Connection::session())
             .map_err(|e| format!("session bus connect failed: {e}"))?;
-        Ok(Self { conn })
+
+        let (mut notify_tx, notify_rx) = UnixStream::pair()
+            .map_err(|e| format!("UnixStream::pair failed: {e}"))?;
+        notify_rx
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+
+        let queue: Arc<Mutex<VecDeque<Message>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let queue_bg = Arc::clone(&queue);
+        let conn_bg = conn.clone();
+
+        std::thread::spawn(move || {
+            block_on(async move {
+                let mut stream = MessageStream::from(&conn_bg);
+                while let Some(res) = futures_next(&mut stream).await {
+                    if let Ok(msg) = res {
+                        if let Ok(mut q) = queue_bg.lock() {
+                            q.push_back(msg);
+                        }
+                        let _ = notify_tx.write(&[1u8]);
+                    }
+                }
+            });
+        });
+
+        Ok(Self {
+            conn,
+            notify_rx,
+            queue,
+        })
     }
 
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.conn.conn().as_raw_fd()
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.notify_rx.as_fd()
     }
 
-    pub fn call(
-        &mut self,
+    pub fn get_property(
+        &self,
         dest: &str,
         path: &str,
         iface: &str,
-        method: &str,
-        args: &[&str],
-    ) -> Result<MarshalledMessage, String> {
+        prop: &str,
+    ) -> Result<OwnedVariant, String> {
         if !is_valid_bus_name(dest) {
             return Err(format!("invalid bus name: '{dest}'"));
         }
-        if !path.starts_with('/') {
-            return Err(format!("invalid object path: '{path}'"));
-        }
+        let obj_path = ObjectPath::try_from(path)
+            .map_err(|e| format!("invalid object path '{path}': {e}"))?;
 
-        let builder = MessageBuilder::new()
-            .call(method)
-            .with_interface(iface)
-            .on(path)
-            .at(dest);
-        let mut msg = builder.build();
-        for arg in args {
-            msg.body
-                .push_param(*arg)
-                .map_err(|e| format!("push_param failed: {e}"))?;
-        }
+        let reply = block_on(self.conn.call_method(
+            Some(dest),
+            obj_path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, prop),
+        ))
+        .map_err(|e| format!("Properties.Get({iface}.{prop}) failed: {e}"))?;
 
-        let id = self
-            .conn
-            .send_message(&mut msg)
-            .and_then(|ctx| ctx.write_all().map_err(force_finish_on_error))
-            .map_err(|e| format!("send failed: {e}"))?;
-
-        self.conn
-            .wait_response(id, Timeout::Infinite)
-            .map_err(|e| format!("wait failed: {e}"))
+        reply
+            .body()
+            .deserialize::<OwnedVariant>()
+            .map_err(|e| format!("deserialize property {prop} failed: {e}"))
     }
 
-    /// Вызов с двумя i32-аргументами (Activate(x, y), SecondaryActivate(x, y),
-    /// ContextMenu(x, y)).
+    /// Вызов с двумя i32-аргументами (`Activate(x, y)`, `SecondaryActivate(x, y)`, `ContextMenu(x, y)`).
     pub fn call_i32_pair(
-        &mut self,
+        &self,
         dest: &str,
         path: &str,
         iface: &str,
         method: &str,
         a: i32,
         b: i32,
-    ) -> Result<MarshalledMessage, String> {
+    ) -> Result<(), String> {
         if !is_valid_bus_name(dest) {
             return Err(format!("invalid bus name: '{dest}'"));
         }
-        if !path.starts_with('/') {
-            return Err(format!("invalid object path: '{path}'"));
-        }
+        let obj_path = ObjectPath::try_from(path)
+            .map_err(|e| format!("invalid object path '{path}': {e}"))?;
 
-        let builder = MessageBuilder::new()
-            .call(method)
-            .with_interface(iface)
-            .on(path)
-            .at(dest);
-        let mut msg = builder.build();
-        msg.body
-            .push_param(a)
-            .map_err(|e| format!("push_param(a): {e}"))?;
-        msg.body
-            .push_param(b)
-            .map_err(|e| format!("push_param(b): {e}"))?;
-
-        let id = self
-            .conn
-            .send_message(&mut msg)
-            .and_then(|ctx| ctx.write_all().map_err(force_finish_on_error))
-            .map_err(|e| format!("send failed: {e}"))?;
-
-        self.conn
-            .wait_response(id, Timeout::Infinite)
-            .map_err(|e| format!("wait failed: {e}"))
+        block_on(
+            self.conn
+                .call_method(Some(dest), obj_path, Some(iface), method, &(a, b)),
+        )
+        .map_err(|e| format!("call {iface}.{method} failed: {e}"))?;
+        Ok(())
     }
 
-    pub fn poll_messages(&mut self) -> Vec<MarshalledMessage> {
-        // Сначала вычитываем ВЕСЬ доступный ввод-вывод из сокета D-Bus
-        // в внутреннюю очередь RpcConn. Без этого try_get_signal()
-        // всегда возвращает None, потому что сокет не прочитан.
-        match self.conn.refill_all() {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("[dbus] refill_all error: {e}");
-                return Vec::new();
+    pub fn add_match(&self, rule: &str) -> Result<(), String> {
+        block_on(self.conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "AddMatch",
+            &(rule,),
+        ))
+        .map_err(|e| format!("AddMatch failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn poll_messages(&mut self) -> Vec<Message> {
+        let mut drain_buf = [0u8; 64];
+        while let Ok(n) = self.notify_rx.read(&mut drain_buf) {
+            if n == 0 {
+                break;
             }
         }
 
-        // Теперь забираем все разобранные сигналы из очереди.
         let mut out = Vec::new();
-        loop {
-            match self.conn.try_get_signal() {
-                Some(msg) => out.push(msg),
-                None => break,
+        if let Ok(mut q) = self.queue.lock() {
+            while let Some(msg) = q.pop_front() {
+                out.push(msg);
             }
         }
         out
     }
+}
 
-    pub fn add_match(&mut self, rule: &str) -> Result<(), String> {
-        let builder = MessageBuilder::new()
-            .call("AddMatch")
-            .with_interface("org.freedesktop.DBus")
-            .on("/org/freedesktop/DBus")
-            .at("org.freedesktop.DBus");
-        let mut msg = builder.build();
-        msg.body
-            .push_param(rule)
-            .map_err(|e| format!("push_param failed: {e}"))?;
-
-        let id = self
-            .conn
-            .send_message(&mut msg)
-            .and_then(|ctx| ctx.write_all().map_err(force_finish_on_error))
-            .map_err(|e| format!("send failed: {e}"))?;
-        self.conn
-            .wait_response(id, Timeout::Infinite)
-            .map_err(|e| format!("wait failed: {e}"))?;
-        Ok(())
-    }
+async fn futures_next(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
+    std::future::poll_fn(|cx| {
+        use std::pin::Pin;
+        use zbus::export::futures_core::Stream;
+        Pin::new(&mut *stream).poll_next(cx)
+    })
+    .await
 }
 
 pub fn is_valid_bus_name(dest: &str) -> bool {

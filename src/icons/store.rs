@@ -72,6 +72,7 @@ pub fn save_icon_file(key: &str, src: &Path) -> Option<PathBuf> {
 }
 
 /// Проверить, есть ли готовая иконка для ключа.
+#[allow(dead_code)]
 pub fn has_icon(key: &str) -> bool {
     app_dir(key).join("icon.png").exists()
 }

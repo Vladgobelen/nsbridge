@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -75,10 +75,20 @@ impl IpcServer {
         })
     }
 
+    pub fn listener_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+
+    #[allow(dead_code)]
     pub fn as_raw_fd(&self) -> i32 {
         self.listener.as_raw_fd()
     }
 
+    pub fn client_borrowed_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.clients.iter().map(|c| c.stream.as_fd()).collect()
+    }
+
+    #[allow(dead_code)]
     pub fn client_fds(&self) -> Vec<i32> {
         self.clients.iter().map(|c| c.stream.as_raw_fd()).collect()
     }

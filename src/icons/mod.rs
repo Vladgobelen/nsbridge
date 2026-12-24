@@ -1,18 +1,43 @@
-//! Поиск и кеширование иконок для окон и трея.
+//! Поиск и кеширование иконок для окон и трея (триггерно + негативный кэш в памяти).
 
 pub mod store;
 mod exe;
 mod png;
 mod resize;
-mod resolver;
+pub mod resolver;
 mod svg;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 /// Размер, в котором nsbridge хранит все иконки в кеше.
 pub const ICON_CACHE_SIZE: u32 = 64;
 
-/// Публичная обёртка над `resize::resize` (RGBA → RGBA) для `tray.rs`.
+static MEMORY_ICON_CACHE: OnceLock<RwLock<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
+fn mem_cache() -> &'static RwLock<HashMap<String, Option<PathBuf>>> {
+    MEMORY_ICON_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn set_icon_theme(theme: Option<String>) {
+    resolver::set_icon_theme(theme);
+    if let Ok(mut guard) = mem_cache().write() {
+        guard.clear();
+    }
+}
+
+pub fn clear_disk_cache() {
+    let dir = store::base_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if let Ok(mut guard) = mem_cache().write() {
+        guard.clear();
+    }
+    resolver::invalidate_index();
+}
+
 pub fn resize_public(
     rgba: &[u8],
     src_w: usize,
@@ -21,6 +46,18 @@ pub fn resize_public(
     dst_h: usize,
 ) -> Vec<u8> {
     resize::resize(rgba, src_w, src_h, dst_w, dst_h)
+}
+
+pub fn resolve_icon_by_key(key: &str) -> Option<PathBuf> {
+    if key.is_empty() || key.starts_with("id:") {
+        return None;
+    }
+    let (exe, class) = if let Some(c) = key.strip_prefix("class:") {
+        ("", c)
+    } else {
+        (key, "")
+    };
+    resolve_icon_path(exe, class)
 }
 
 pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
@@ -33,11 +70,26 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
         return None;
     }
 
+    if let Ok(guard) = mem_cache().read() {
+        if let Some(cached) = guard.get(key) {
+            return cached.clone();
+        }
+    }
+
+    let resolved = resolve_uncached(key, exe_path, class);
+
+    if let Ok(mut guard) = mem_cache().write() {
+        guard.insert(key.to_string(), resolved.clone());
+    }
+
+    resolved
+}
+
+fn resolve_uncached(key: &str, exe_path: &str, class: &str) -> Option<PathBuf> {
     if let Some(p) = store::icon_path(key) {
         return Some(p);
     }
 
-    // Wine/PE — извлекаем иконку из .exe.
     if exe_path.to_lowercase().ends_with(".exe") {
         if let Some(i) = exe::extract_from_exe(Path::new(exe_path)) {
             return normalize_and_save(key, &i.rgba, i.width, i.height);
@@ -45,7 +97,6 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
         return None;
     }
 
-    // AppImage — извлекаем .DirIcon (или png/svg из корня точки монтирования).
     if exe_path.to_lowercase().ends_with(".appimage") {
         if let Some(mount_dir) = crate::proc::find_appimage_mount_dir(exe_path) {
             if let Some((rgba, w, h)) = extract_from_appimage_mount(&mount_dir) {
@@ -54,7 +105,6 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
         }
     }
 
-    // Стандартный путь: resolver (desktop / class / exe stem) -> файл.
     if let Some(path) = resolver::resolve_icon_path(exe_path, class) {
         if let Some((rgba, w, h)) = decode_by_ext(&path) {
             return normalize_and_save(key, &rgba, w, h);
@@ -65,7 +115,6 @@ pub fn resolve_icon_path(exe_path: &str, class: &str) -> Option<PathBuf> {
 }
 
 fn extract_from_appimage_mount(mount_dir: &Path) -> Option<(Vec<u8>, usize, usize)> {
-    // 1. Стандартный .DirIcon (может быть симлинком на .png или .svg)
     let dir_icon = mount_dir.join(".DirIcon");
     if let Ok(resolved) = std::fs::canonicalize(&dir_icon) {
         if let Some(decoded) = decode_any(&resolved) {
@@ -77,7 +126,6 @@ fn extract_from_appimage_mount(mount_dir: &Path) -> Option<(Vec<u8>, usize, usiz
         }
     }
 
-    // 2. Ищем любой .png или .svg в корне смонтированного AppImage
     if let Ok(entries) = std::fs::read_dir(mount_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -100,7 +148,6 @@ fn decode_any(path: &Path) -> Option<(Vec<u8>, usize, usize)> {
     if let Some(res) = decode_by_ext(path) {
         return Some(res);
     }
-    // Для .DirIcon без расширения пробуем PNG, затем SVG
     if let Some(i) = png::decode(path) {
         return Some((i.rgba, i.width, i.height));
     }

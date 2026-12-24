@@ -1,6 +1,8 @@
 //! X11: подключение, атомы, чтение EWMH-свойств, сборка WindowInfo,
 //! управление окнами (activate, toggle, close: minimize/unminimize).
 
+use std::collections::HashMap;
+
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
@@ -47,6 +49,7 @@ pub struct Atoms {
 
 pub struct X11 {
     pub conn: RustConnection,
+    #[allow(dead_code)]
     pub screen_num: usize,
     pub root: Window,
     pub atoms: Atoms,
@@ -102,20 +105,27 @@ impl X11 {
         Ok(Self { conn, screen_num, root, atoms })
     }
 
-    pub fn subscribe_all_windows(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let client_list = match self.conn
-            .get_property(false, self.root, self.atoms.net_client_list, AtomEnum::WINDOW, 0, 1024)
+    pub fn client_list(&self) -> Vec<Window> {
+        self.conn
+            .get_property(
+                false,
+                self.root,
+                self.atoms.net_client_list,
+                AtomEnum::WINDOW,
+                0,
+                1024,
+            )
             .ok()
             .and_then(|c| c.reply().ok())
-        {
-            Some(r) => r.value32().map(|it| it.collect::<Vec<Window>>()).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        for win in client_list {
+            .and_then(|r| r.value32().map(|it| it.collect::<Vec<Window>>()))
+            .unwrap_or_default()
+    }
+
+    pub fn subscribe_all_windows(&self) -> Result<(), Box<dyn std::error::Error>> {
+        for win in self.client_list() {
             let _ = self.conn.change_window_attributes(
                 win,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
             );
         }
         let _ = self.conn.flush();
@@ -123,7 +133,8 @@ impl X11 {
     }
 
     pub fn prop_u32(&self, win: Window, atom: u32) -> Option<u32> {
-        let r = self.conn
+        let r = self
+            .conn
             .get_property(false, win, atom, AtomEnum::ANY, 0, 1)
             .ok()?
             .reply()
@@ -131,11 +142,14 @@ impl X11 {
         if r.value_len == 0 || r.value.len() < 4 {
             return None;
         }
-        Some(u32::from_ne_bytes([r.value[0], r.value[1], r.value[2], r.value[3]]))
+        Some(u32::from_ne_bytes([
+            r.value[0], r.value[1], r.value[2], r.value[3],
+        ]))
     }
 
     pub fn prop_string(&self, win: Window, atom: u32) -> Option<String> {
-        let r = self.conn
+        let r = self
+            .conn
             .get_property(false, win, atom, AtomEnum::ANY, 0, 1024)
             .ok()?
             .reply()
@@ -149,18 +163,20 @@ impl X11 {
     }
 
     pub fn prop_wm_class(&self, win: Window) -> (String, String) {
-        let r = self.conn
+        let r = self
+            .conn
             .get_property(false, win, self.atoms.wm_class, AtomEnum::STRING, 0, 64)
             .ok()
             .and_then(|c| c.reply().ok());
         if let Some(r) = r {
             if r.value_len > 0 {
-                let parts: Vec<String> = r.value
+                let parts: Vec<String> = r
+                    .value
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
                     .map(|s| String::from_utf8_lossy(s).to_string())
                     .collect();
-                let instance = parts.get(0).cloned().unwrap_or_default();
+                let instance = parts.first().cloned().unwrap_or_default();
                 let class = parts.get(1).cloned().unwrap_or_default();
                 return (instance, class);
             }
@@ -169,7 +185,8 @@ impl X11 {
     }
 
     pub fn prop_atoms(&self, win: Window, atom: u32) -> Vec<u32> {
-        let r = self.conn
+        let r = self
+            .conn
             .get_property(false, win, atom, AtomEnum::ATOM, 0, 32)
             .ok()
             .and_then(|c| c.reply().ok());
@@ -228,65 +245,90 @@ impl X11 {
         types.contains(&self.atoms.net_wm_window_type_normal)
     }
 
-    pub fn collect_windows(&self) -> Vec<WindowInfo> {
-        let client_list = match self.conn
-            .get_property(false, self.root, self.atoms.net_client_list, AtomEnum::WINDOW, 0, 1024)
-            .ok()
-            .and_then(|c| c.reply().ok())
+    pub fn collect_single_window(
+        &self,
+        win: Window,
+        root_active: Option<Window>,
+        pid_cache: &mut HashMap<u32, (String, BinaryKind)>,
+    ) -> Option<WindowInfo> {
+        let states = self.prop_atoms(win, self.atoms.net_wm_state);
+        if states.contains(&self.atoms.net_wm_state_skip_taskbar)
+            || states.contains(&self.atoms.net_wm_state_skip_pager)
         {
-            Some(r) => r.value32().map(|it| it.collect::<Vec<Window>>()).unwrap_or_default(),
-            None => Vec::new(),
+            return None;
+        }
+        if let Some(wm_state) = self.prop_u32(win, self.atoms.wm_state) {
+            if wm_state == 0 {
+                return None;
+            }
+        }
+        let types = self.prop_atoms(win, self.atoms.net_wm_window_type);
+        if !types.is_empty() {
+            let service = self.service_types();
+            if service[..13].iter().any(|t| types.contains(t))
+                || !types.contains(&self.atoms.net_wm_window_type_normal)
+            {
+                return None;
+            }
+        }
+
+        let pid = self.prop_u32(win, self.atoms.net_wm_pid);
+        let title = self
+            .prop_string(win, self.atoms.net_wm_name)
+            .or_else(|| self.prop_string(win, self.atoms.wm_name))
+            .unwrap_or_default();
+        let (instance, class) = self.prop_wm_class(win);
+
+        if title.is_empty() && class.is_empty() {
+            return None;
+        }
+
+        let (exe_path, kind) = match pid {
+            Some(p) => pid_cache
+                .entry(p)
+                .or_insert_with(|| proc::resolve_exe(p))
+                .clone(),
+            None => (String::new(), BinaryKind::Unknown),
         };
 
+        let is_hidden = states.contains(&self.atoms.net_wm_state_hidden);
+        let is_active =
+            states.contains(&self.atoms.net_wm_state_focused) || root_active == Some(win);
+
+        let icon_path =
+            icons::resolve_icon_path(&exe_path, &class).map(|p| p.to_string_lossy().to_string());
+
+        Some(WindowInfo {
+            id: win,
+            pid,
+            title,
+            class,
+            instance,
+            exe_path,
+            kind,
+            is_active,
+            is_hidden,
+            icon_path,
+        })
+    }
+
+    pub fn collect_windows_with_cache(
+        &self,
+        pid_cache: &mut HashMap<u32, (String, BinaryKind)>,
+    ) -> Vec<WindowInfo> {
+        let client_list = self.client_list();
         let root_active = self.prop_u32(self.root, self.atoms.net_active_window);
 
-        let mut windows = Vec::new();
+        let mut windows = Vec::with_capacity(client_list.len());
         for win in client_list {
-            if !self.is_normal_window(win) {
-                continue;
+            if let Some(info) = self.collect_single_window(win, root_active, pid_cache) {
+                windows.push(info);
             }
-
-            let pid = self.prop_u32(win, self.atoms.net_wm_pid);
-            let title = self.prop_string(win, self.atoms.net_wm_name)
-                .or_else(|| self.prop_string(win, self.atoms.wm_name))
-                .unwrap_or_default();
-            let (instance, class) = self.prop_wm_class(win);
-
-            if title.is_empty() && class.is_empty() {
-                continue;
-            }
-
-            let (exe_path, kind) = match pid {
-                Some(p) => proc::resolve_exe(p),
-                None => (String::new(), BinaryKind::Unknown),
-            };
-
-            let states = self.prop_atoms(win, self.atoms.net_wm_state);
-            let is_hidden = states.contains(&self.atoms.net_wm_state_hidden);
-            let is_active =
-                states.contains(&self.atoms.net_wm_state_focused) || root_active == Some(win);
-
-            let icon_path = icons::resolve_icon_path(&exe_path, &class)
-                .map(|p| p.to_string_lossy().to_string());
-
-            windows.push(WindowInfo {
-                id: win,
-                pid,
-                title,
-                class,
-                instance,
-                exe_path,
-                kind,
-                is_active,
-                is_hidden,
-                icon_path,
-            });
         }
         windows
     }
 
     pub fn activate_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
-        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] send _NET_ACTIVE_WINDOW win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -305,10 +347,8 @@ impl X11 {
 
     pub fn close_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         if !self.is_normal_window(win) {
-            eprintln!("[CLICK-TRACE:5-BRIDGE-X11] close_window ignored (not normal) win=0x{:x}", win);
             return Ok(());
         }
-        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] send _NET_CLOSE_WINDOW win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -326,7 +366,6 @@ impl X11 {
     }
 
     pub fn minimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
-        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] send WM_CHANGE_STATE(3) win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -343,8 +382,8 @@ impl X11 {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn unminimize_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
-        eprintln!("[CLICK-TRACE:5-BRIDGE-X11] send _NET_WM_STATE remove HIDDEN win=0x{:x}", win);
         let ev = ClientMessageEvent::new(
             32,
             win,
@@ -363,31 +402,15 @@ impl X11 {
 
     pub fn toggle_window(&self, win: Window) -> Result<(), Box<dyn std::error::Error>> {
         let normal = self.is_normal_window(win);
+        if !normal {
+            return Ok(());
+        }
+
         let states = self.prop_atoms(win, self.atoms.net_wm_state);
         let root_active = self.prop_u32(self.root, self.atoms.net_active_window);
         let is_active =
             states.contains(&self.atoms.net_wm_state_focused) || root_active == Some(win);
         let is_hidden = states.contains(&self.atoms.net_wm_state_hidden);
-        let wm_state = self.prop_u32(win, self.atoms.wm_state);
-        let (_, class) = self.prop_wm_class(win);
-        let title = self.prop_string(win, self.atoms.net_wm_name).unwrap_or_default();
-
-        eprintln!(
-            "[CLICK-TRACE:5-BRIDGE-X11] toggle_window win=0x{:x} class='{}' title='{}' normal={} active={} (root_active={:?}) hidden={} wm_state={:?}",
-            win,
-            class,
-            title,
-            normal,
-            is_active,
-            root_active.map(|w| format!("0x{:x}", w)),
-            is_hidden,
-            wm_state
-        );
-
-        if !normal {
-            eprintln!("[CLICK-TRACE:5-BRIDGE-X11] toggle_window ABORT: not normal window");
-            return Ok(());
-        }
 
         if is_active && !is_hidden {
             self.minimize_window(win)?;
