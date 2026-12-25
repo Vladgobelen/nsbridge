@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod apps;
 mod clock;
 mod dbus;
 mod events;
@@ -20,6 +21,7 @@ use nstk::DeTheme;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask};
 
+use crate::apps::scan_applications;
 use crate::clock::MinuteClock;
 use crate::dbus::DBus;
 use crate::events::BridgeState;
@@ -77,6 +79,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let apps_cache = scan_applications();
+
     let mut state = BridgeState {
         x11,
         dbus_conn,
@@ -85,6 +89,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pid_cache: HashMap::new(),
         prev_windows: Vec::new(),
         has_prev: false,
+        apps_cache,
     };
 
     loop {

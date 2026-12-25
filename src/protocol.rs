@@ -3,6 +3,7 @@
 use nstk::DeTheme;
 use serde::{Deserialize, Serialize};
 
+use crate::apps::AppCategory;
 use crate::tray::TrayOut;
 use crate::window::WindowInfo;
 
@@ -11,6 +12,7 @@ use crate::window::WindowInfo;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
     Request,
+    RefreshApps,
     ReloadTheme,
     ResolveIcon { key: String },
     Toggle { id: u32 },
@@ -81,6 +83,21 @@ pub fn encode_windows(windows: &[WindowInfo]) -> String {
         data: windows,
     };
     serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"windows","data":[]}"#.to_string())
+}
+
+/// Сформировать JSON `apps` (категоризированный список `.desktop`-приложений).
+pub fn encode_apps(categories: &[AppCategory]) -> String {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        data: &'a [AppCategory],
+    }
+    let env = Envelope {
+        kind: "apps",
+        data: categories,
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"apps","data":[]}"#.to_string())
 }
 
 /// Сформировать JSON `tray`.

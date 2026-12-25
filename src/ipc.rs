@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -64,8 +64,6 @@ impl IpcServer {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Биндим временный сокет и атомарно переименовываем:
-        // когда inotify в nspanel увидит IN_MOVED_TO, listen() уже активен.
         let tmp_path = path.with_extension(format!("sock.tmp.{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp_path);
         let listener = UnixListener::bind(&tmp_path)?;
@@ -86,18 +84,8 @@ impl IpcServer {
         self.listener.as_fd()
     }
 
-    #[allow(dead_code)]
-    pub fn as_raw_fd(&self) -> i32 {
-        self.listener.as_raw_fd()
-    }
-
     pub fn client_borrowed_fds(&self) -> Vec<BorrowedFd<'_>> {
         self.clients.iter().map(|c| c.stream.as_fd()).collect()
-    }
-
-    #[allow(dead_code)]
-    pub fn client_fds(&self) -> Vec<i32> {
-        self.clients.iter().map(|c| c.stream.as_raw_fd()).collect()
     }
 
     pub fn clients_count(&self) -> usize {

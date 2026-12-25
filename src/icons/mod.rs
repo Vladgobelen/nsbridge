@@ -1,8 +1,6 @@
 //! Поиск и кеширование иконок для окон и трея (триггерно + негативный кэш в памяти).
 
 mod exe;
-mod png;
-mod resize;
 pub mod resolver;
 pub mod store;
 mod svg;
@@ -10,6 +8,9 @@ mod svg;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
+
+use nstk::img::png as nstk_png;
+use nstk::img::resize as nstk_resize;
 
 /// Размер, в котором nsbridge хранит все иконки в кеше.
 pub const ICON_CACHE_SIZE: u32 = 64;
@@ -45,7 +46,7 @@ pub fn resize_public(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    resize::resize(rgba, src_w, src_h, dst_w, dst_h)
+    nstk_resize::resize_rgba(rgba, src_w, src_h, dst_w, dst_h)
 }
 
 pub fn resolve_icon_by_key(key: &str) -> Option<PathBuf> {
@@ -148,7 +149,7 @@ fn decode_any(path: &Path) -> Option<(Vec<u8>, usize, usize)> {
     if let Some(res) = decode_by_ext(path) {
         return Some(res);
     }
-    if let Some(i) = png::decode(path) {
+    if let Some(i) = nstk_png::decode(path) {
         return Some((i.rgba, i.width, i.height));
     }
     if let Some(i) = svg::decode(path, ICON_CACHE_SIZE) {
@@ -196,7 +197,7 @@ fn decode_by_ext(path: &Path) -> Option<(Vec<u8>, usize, usize)> {
     } else if ext.eq_ignore_ascii_case("ico") {
         exe::decode_ico_file(path).map(|i| (i.rgba, i.width, i.height))
     } else {
-        png::decode(path).map(|i| (i.rgba, i.width, i.height))
+        nstk_png::decode(path).map(|i| (i.rgba, i.width, i.height))
     }
 }
 
@@ -205,7 +206,7 @@ fn normalize_and_save(key: &str, rgba: &[u8], w: usize, h: usize) -> Option<Path
     let normalized: Vec<u8> = if w == nw && h == nh {
         rgba.to_vec()
     } else {
-        resize::resize(rgba, w, h, nw, nh)
+        nstk_resize::resize_rgba(rgba, w, h, nw, nh)
     };
     store::save_icon_rgba(key, ICON_CACHE_SIZE, ICON_CACHE_SIZE, &normalized)
 }

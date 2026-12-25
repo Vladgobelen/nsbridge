@@ -6,12 +6,14 @@ use nstk::DeTheme;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
 
+use crate::apps::{scan_applications, AppCategory};
 use crate::clock::MinuteClock;
 use crate::dbus::DBus;
 use crate::icons;
 use crate::ipc::IpcServer;
 use crate::protocol::{
-    encode_icon_resolved, encode_theme, encode_time, encode_tray, encode_windows, ClientMsg,
+    encode_apps, encode_icon_resolved, encode_theme, encode_time, encode_tray, encode_windows,
+    ClientMsg,
 };
 use crate::tray::TrayState;
 use crate::window::{BinaryKind, WindowInfo};
@@ -25,6 +27,7 @@ pub struct BridgeState {
     pub pid_cache: HashMap<u32, (String, BinaryKind)>,
     pub prev_windows: Vec<WindowInfo>,
     pub has_prev: bool,
+    pub apps_cache: Vec<AppCategory>,
 }
 
 impl BridgeState {
@@ -39,6 +42,7 @@ impl BridgeState {
     pub fn broadcast_all(&mut self, server: &mut IpcServer) {
         server.broadcast(&encode_theme(&self.current_theme));
         server.broadcast(&encode_windows(&self.prev_windows));
+        server.broadcast(&encode_apps(&self.apps_cache));
         let tray_items = self.tray.snapshot();
         server.broadcast(&encode_tray(&tray_items));
         server.broadcast(&encode_time(&MinuteClock::format_now()));
@@ -47,6 +51,7 @@ impl BridgeState {
     pub fn send_all(&mut self, server: &mut IpcServer, idx: usize) {
         server.send_to(idx, &encode_theme(&self.current_theme));
         server.send_to(idx, &encode_windows(&self.prev_windows));
+        server.send_to(idx, &encode_apps(&self.apps_cache));
         let tray_items = self.tray.snapshot();
         server.send_to(idx, &encode_tray(&tray_items));
         server.send_to(idx, &encode_time(&MinuteClock::format_now()));
@@ -188,10 +193,18 @@ impl BridgeState {
                     let reply = encode_icon_resolved(&key, path.as_deref());
                     server.send_to(idx, &reply);
                 }
+                Ok(ClientMsg::RefreshApps) => {
+                    icons::resolver::invalidate_index();
+                    self.apps_cache = scan_applications();
+                    server.send_to(idx, &encode_apps(&self.apps_cache));
+                }
                 Ok(ClientMsg::Request) => {
                     let _ = self.x11.subscribe_all_windows();
                     self.prev_windows = self.collect_windows();
                     self.has_prev = true;
+                    if self.apps_cache.is_empty() {
+                        self.apps_cache = scan_applications();
+                    }
                     self.send_all(server, idx);
                 }
                 Ok(ClientMsg::ReloadTheme) => {
