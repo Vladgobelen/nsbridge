@@ -1,10 +1,10 @@
 //! Протокол обмена сообщениями между `nsbridge` и клиентами (панелью).
 
+use nstk::DeTheme;
 use serde::{Deserialize, Serialize};
 
-use crate::group::AppGroup;
-use crate::theme::DeTheme;
 use crate::tray::TrayOut;
+use crate::window::WindowInfo;
 
 /// Сообщение от клиента (панели).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,25 +28,59 @@ pub enum ClientMsg {
 /// Сформировать JSON `theme`.
 pub fn encode_theme(theme: &DeTheme) -> String {
     #[derive(Serialize)]
-    struct Envelope<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        data: &'a DeTheme,
+    struct ThemeData<'a> {
+        use_kde: bool,
+        icon_theme: &'a Option<String>,
+        panel_bg: u32,
+        panel_fg: u32,
+        button_bg: u32,
+        button_hover: u32,
+        button_pressed: u32,
+        accent: u32,
+        border: u32,
+        popup_bg: u32,
+        titlebar_active: u32,
+        titlebar_inactive: u32,
     }
-    let env = Envelope { kind: "theme", data: theme };
-    serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"theme","data":{}}"#.to_string())
-}
-
-/// Сформировать JSON `groups`.
-pub fn encode_groups(groups: &[AppGroup]) -> String {
     #[derive(Serialize)]
     struct Envelope<'a> {
         #[serde(rename = "type")]
         kind: &'a str,
-        data: &'a [AppGroup],
+        data: ThemeData<'a>,
     }
-    let env = Envelope { kind: "groups", data: groups };
-    serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"groups","data":[]}"#.to_string())
+    let env = Envelope {
+        kind: "theme",
+        data: ThemeData {
+            use_kde: theme.use_kde,
+            icon_theme: &theme.icon_theme,
+            panel_bg: theme.panel_bg,
+            panel_fg: theme.panel_fg,
+            button_bg: theme.button_bg,
+            button_hover: theme.button_hover,
+            button_pressed: theme.button_pressed,
+            accent: theme.accent,
+            border: theme.border,
+            popup_bg: theme.popup_bg,
+            titlebar_active: theme.titlebar_active,
+            titlebar_inactive: theme.titlebar_inactive,
+        },
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"theme","data":{}}"#.to_string())
+}
+
+/// Сформировать JSON `windows` (плоский список окон; группировкой управляет виджет).
+pub fn encode_windows(windows: &[WindowInfo]) -> String {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        data: &'a [WindowInfo],
+    }
+    let env = Envelope {
+        kind: "windows",
+        data: windows,
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"windows","data":[]}"#.to_string())
 }
 
 /// Сформировать JSON `tray`.
@@ -77,7 +111,10 @@ pub fn encode_tray(items: &[TrayOut]) -> String {
         kind: &'a str,
         data: &'a [Out<'a>],
     }
-    let env = Envelope { kind: "tray", data: &data };
+    let env = Envelope {
+        kind: "tray",
+        data: &data,
+    };
     serde_json::to_string(&env).unwrap_or_else(|_| r#"{"type":"tray","data":[]}"#.to_string())
 }
 

@@ -11,19 +11,18 @@ pub enum BinaryKind {
     Unknown,
 }
 
-#[allow(dead_code)]
-impl BinaryKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            BinaryKind::Native => "native",
-            BinaryKind::Wine => "wine",
-            BinaryKind::Flatpak => "flatpak",
-            BinaryKind::Unknown => "unknown",
+impl From<nstk::BinaryKind> for BinaryKind {
+    fn from(k: nstk::BinaryKind) -> Self {
+        match k {
+            nstk::BinaryKind::Native => BinaryKind::Native,
+            nstk::BinaryKind::Wine => BinaryKind::Wine,
+            nstk::BinaryKind::Flatpak => BinaryKind::Flatpak,
+            nstk::BinaryKind::Unknown => BinaryKind::Unknown,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u32,
     #[serde(default)]
@@ -44,31 +43,6 @@ pub struct WindowInfo {
     pub is_hidden: bool,
     #[serde(default)]
     pub icon_path: Option<String>,
-}
-
-#[allow(dead_code)]
-impl WindowInfo {
-    /// Стабильный ключ для группировки (наш «AppId»).
-    pub fn app_key(&self) -> String {
-        if !self.exe_path.is_empty() {
-            self.exe_path.clone()
-        } else if !self.class.is_empty() {
-            format!("class:{}", self.class)
-        } else {
-            format!("id:{}", self.id)
-        }
-    }
-
-    /// Человекочитаемый лейбл для UI.
-    pub fn label(&self) -> String {
-        if !self.class.is_empty() {
-            self.class.clone()
-        } else if !self.title.is_empty() {
-            self.title.clone()
-        } else {
-            format!("0x{:x}", self.id)
-        }
-    }
 }
 
 fn default_kind() -> BinaryKind {

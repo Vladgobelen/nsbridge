@@ -1,10 +1,10 @@
 //! Поиск и кеширование иконок для окон и трея (триггерно + негативный кэш в памяти).
 
-pub mod store;
 mod exe;
 mod png;
 mod resize;
 pub mod resolver;
+pub mod store;
 mod svg;
 
 use std::collections::HashMap;
@@ -98,7 +98,7 @@ fn resolve_uncached(key: &str, exe_path: &str, class: &str) -> Option<PathBuf> {
     }
 
     if exe_path.to_lowercase().ends_with(".appimage") {
-        if let Some(mount_dir) = crate::proc::find_appimage_mount_dir(exe_path) {
+        if let Some(mount_dir) = nstk::find_appimage_mount_dir(exe_path) {
             if let Some((rgba, w, h)) = extract_from_appimage_mount(&mount_dir) {
                 return normalize_and_save(key, &rgba, w, h);
             }
