@@ -150,11 +150,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         if accept_ready {
             let mut srv = server.lock().unwrap();
-            srv.accept_pending();
-            let _ = state.x11.subscribe_all_windows();
-            state.prev_windows = state.collect_windows();
-            state.has_prev = true;
-            state.broadcast_all(&mut srv);
+            let new_clients = srv.accept_pending();
+            if !new_clients.is_empty() {
+                let _ = state.x11.subscribe_all_windows();
+                state.prev_windows = state.collect_windows();
+                state.has_prev = true;
+                for idx in new_clients.into_iter().rev() {
+                    state.send_all(&mut srv, idx);
+                }
+            }
         }
 
         if clock_ready {

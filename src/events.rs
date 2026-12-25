@@ -86,11 +86,27 @@ impl BridgeState {
                         dirty_windows.insert(e.window);
                     }
                 }
-                x11rb::protocol::Event::DestroyNotify(_)
-                | x11rb::protocol::Event::UnmapNotify(_)
-                | x11rb::protocol::Event::MapNotify(_)
-                | x11rb::protocol::Event::ReparentNotify(_) => {
-                    full_refresh = true;
+                x11rb::protocol::Event::MapNotify(e) => {
+                    if !e.override_redirect {
+                        full_refresh = true;
+                    }
+                }
+                x11rb::protocol::Event::DestroyNotify(e) => {
+                    if self.prev_windows.iter().any(|w| w.id == e.window) {
+                        full_refresh = true;
+                    }
+                }
+                x11rb::protocol::Event::UnmapNotify(e) => {
+                    if self.prev_windows.iter().any(|w| w.id == e.window) {
+                        full_refresh = true;
+                    }
+                }
+                x11rb::protocol::Event::ReparentNotify(e) => {
+                    if e.parent == self.x11.root
+                        || self.prev_windows.iter().any(|w| w.id == e.window)
+                    {
+                        full_refresh = true;
+                    }
                 }
                 _ => {}
             }
