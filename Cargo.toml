@@ -8,7 +8,7 @@ chrono = "0.4.45"
 freedesktop-icons = "0.4.0"
 ico = "0.6.0"
 icoextract_rs = "0.1.2"
-nix = { version = "0.31.3", features = ["poll", "time", "user"] }
+nix = { version = "0.31.3", features = ["poll", "time", "user", "inotify"] }
 png = "0.18.1"
 resvg = "0.49.0"
 serde = { version = "1.0.229", features = ["derive"] }
