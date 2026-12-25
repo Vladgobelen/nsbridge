@@ -60,14 +60,21 @@ pub struct IpcServer {
 impl IpcServer {
     pub fn bind<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path.as_ref();
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let listener = UnixListener::bind(path)?;
+
+        // Биндим временный сокет и атомарно переименовываем:
+        // когда inotify в nspanel увидит IN_MOVED_TO, listen() уже активен.
+        let tmp_path = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_path);
+        let listener = UnixListener::bind(&tmp_path)?;
         listener.set_nonblocking(true)?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+
         Ok(Self {
             path: path.to_path_buf(),
             listener,
