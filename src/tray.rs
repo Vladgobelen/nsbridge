@@ -54,7 +54,6 @@ impl TrayState {
         match self.watcher.classify(msg) {
             None => false,
             Some(watcher::ReloadKind::List) => {
-                eprintln!("[dbus][tray] list changed, reloading...");
                 match self.watcher.reload_list(dbus) {
                     Ok(()) => {
                         eprintln!(
@@ -71,19 +70,16 @@ impl TrayState {
                 }
             }
             Some(watcher::ReloadKind::Item(dest, path)) => {
-                eprintln!(
-                    "[dbus][tray] item changed dest='{}' path='{}'",
-                    dest, path
-                );
+                let keys_to_drop: Option<(String, String)> = self
+                    .watcher
+                    .items()
+                    .iter()
+                    .find(|i| i.dest == dest && i.path == path)
+                    .map(|it| (it.icon_name.clone(), pixmap_key(it)));
+
                 if self.watcher.refresh_item(dbus, &dest, &path) {
-                    if let Some(it) = self
-                        .watcher
-                        .items()
-                        .iter()
-                        .find(|i| i.dest == dest && i.path == path)
-                    {
-                        let key = pixmap_key(it);
-                        self.icon_cache.remove(&it.icon_name);
+                    if let Some((icon_name, key)) = keys_to_drop {
+                        self.icon_cache.remove(&icon_name);
                         self.icon_cache.remove(&key);
                     }
                     true
@@ -93,7 +89,24 @@ impl TrayState {
             }
             Some(watcher::ReloadKind::RemoveByDest(dest)) => {
                 eprintln!("[dbus][tray] dest '{}' lost owner, removing item", dest);
-                self.watcher.remove_by_dest(&dest)
+                if self.watcher.remove_by_dest(&dest) {
+                    self.icon_cache.clear();
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(watcher::ReloadKind::RemoveItem(sender, path)) => {
+                eprintln!(
+                    "[dbus][tray] item removed sender='{}' path='{}'",
+                    sender, path
+                );
+                if self.watcher.remove_item(&sender, &path) {
+                    self.icon_cache.clear();
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

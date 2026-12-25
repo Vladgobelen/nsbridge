@@ -57,6 +57,18 @@ impl DBus {
         self.notify_rx.as_fd()
     }
 
+    pub fn get_name_owner(&self, name: &str) -> Option<String> {
+        let reply = block_on(self.conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(name,),
+        ))
+        .ok()?;
+        reply.body().deserialize::<String>().ok()
+    }
+
     pub fn get_property(
         &self,
         dest: &str,

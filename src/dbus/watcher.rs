@@ -1,6 +1,7 @@
 //! StatusNotifierWatcher (KDE/StatusNotifierItem) — системный трей на базе `zbus` 6.
 
 use zbus::message::{Message, Type as MessageType};
+use zbus::OwnedObjectPath;
 
 use super::DBus;
 
@@ -21,6 +22,7 @@ pub struct IconPixmapData {
 #[derive(Debug, Clone)]
 pub struct TrayItem {
     pub dest: String,
+    pub owner: String,
     pub path: String,
     pub title: String,
     pub icon_name: String,
@@ -33,8 +35,9 @@ pub struct TrayItem {
 pub enum ReloadKind {
     List,
     Item(String, String),
-    /// Приложение потеряло bus name — удалить item по dest.
+    /// Приложение потеряло bus name или сняло интерфейс — удалить item.
     RemoveByDest(String),
+    RemoveItem(String, String),
 }
 
 pub struct Watcher {
@@ -60,8 +63,13 @@ impl Watcher {
     }
 
     pub fn subscribe(&mut self, dbus: &DBus) -> Result<(), String> {
-        dbus.add_match("type='signal',interface='org.kde.StatusNotifierWatcher'")?;
+        dbus.add_match(
+            "type='signal',interface='org.kde.StatusNotifierWatcher',path='/StatusNotifierWatcher'",
+        )?;
         dbus.add_match("type='signal',interface='org.kde.StatusNotifierItem'")?;
+        dbus.add_match(
+            "type='signal',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
+        )?;
         dbus.add_match(
             "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
         )?;
@@ -107,6 +115,9 @@ impl Watcher {
         match (iface, member) {
             ("org.kde.StatusNotifierWatcher", "StatusNotifierItemRegistered")
             | ("org.kde.StatusNotifierWatcher", "StatusNotifierItemUnregistered") => {
+                if path != WATCHER_PATH {
+                    return None;
+                }
                 Some(ReloadKind::List)
             }
             ("org.kde.StatusNotifierItem", "NewTitle")
@@ -117,22 +128,52 @@ impl Watcher {
                 let dest = self
                     .items
                     .iter()
-                    .find(|it| it.path == path && (sender.is_empty() || it.dest == sender))
+                    .find(|it| {
+                        it.path == path
+                            && (sender.is_empty() || it.dest == sender || it.owner == sender)
+                    })
                     .or_else(|| self.items.iter().find(|it| it.path == path))
                     .map(|it| it.dest.clone())?;
                 Some(ReloadKind::Item(dest, path.to_string()))
             }
-            ("org.freedesktop.DBus", "NameOwnerChanged") => {
-                let (name, _old_owner, new_owner): (String, String, String) =
+            ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved") => {
+                let sender = header.sender().map(|s| s.as_str()).unwrap_or("");
+                let (obj_path, ifaces): (OwnedObjectPath, Vec<String>) =
                     msg.body().deserialize().ok()?;
-                if name.is_empty() || !new_owner.is_empty() {
+                if !ifaces.iter().any(|i| i == ITEM_IFACE) {
                     return None;
                 }
-                let exists = self.items.iter().any(|it| it.dest == name);
+                let p_str = obj_path.as_str();
+                let exists = self.items.iter().any(|it| {
+                    it.path == p_str
+                        && (sender.is_empty() || it.dest == sender || it.owner == sender)
+                });
                 if !exists {
                     return None;
                 }
-                Some(ReloadKind::RemoveByDest(name))
+                Some(ReloadKind::RemoveItem(
+                    sender.to_string(),
+                    p_str.to_string(),
+                ))
+            }
+            ("org.freedesktop.DBus", "NameOwnerChanged") => {
+                let (name, old_owner, new_owner): (String, String, String) =
+                    msg.body().deserialize().ok()?;
+                if !new_owner.is_empty() {
+                    return None;
+                }
+                let matched_key = self.items.iter().find_map(|it| {
+                    if it.dest == name || it.owner == name {
+                        Some(name.clone())
+                    } else if !old_owner.is_empty()
+                        && (it.dest == old_owner || it.owner == old_owner)
+                    {
+                        Some(old_owner.clone())
+                    } else {
+                        None
+                    }
+                })?;
+                Some(ReloadKind::RemoveByDest(matched_key))
             }
             _ => None,
         }
@@ -149,13 +190,24 @@ impl Watcher {
                 }
                 false
             }
-            Err(_) => false,
+            Err(_) => self.remove_item(dest, path),
         }
     }
 
     pub fn remove_by_dest(&mut self, dest: &str) -> bool {
         let before = self.items.len();
-        self.items.retain(|it| it.dest != dest);
+        self.items.retain(|it| it.dest != dest && it.owner != dest);
+        self.items.len() != before
+    }
+
+    pub fn remove_item(&mut self, sender_or_dest: &str, path: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|it| {
+            !(it.path == path
+                && (sender_or_dest.is_empty()
+                    || it.dest == sender_or_dest
+                    || it.owner == sender_or_dest))
+        });
         self.items.len() != before
     }
 
@@ -188,16 +240,20 @@ pub fn split_item(s: &str) -> Option<(String, String)> {
 }
 
 pub fn read_item_props(dbus: &DBus, dest: &str, path: &str) -> Result<TrayItem, String> {
-    let title = get_property_string(dbus, dest, path, ITEM_IFACE, "Title").unwrap_or_default();
+    let owner = dbus
+        .get_name_owner(dest)
+        .ok_or_else(|| format!("no D-Bus owner for '{dest}'"))?;
+    let title = get_property_string(dbus, &owner, path, ITEM_IFACE, "Title").unwrap_or_default();
     let icon_name =
-        get_property_string(dbus, dest, path, ITEM_IFACE, "IconName").unwrap_or_default();
-    let status = get_property_string(dbus, dest, path, ITEM_IFACE, "Status").unwrap_or_default();
+        get_property_string(dbus, &owner, path, ITEM_IFACE, "IconName").unwrap_or_default();
+    let status = get_property_string(dbus, &owner, path, ITEM_IFACE, "Status").unwrap_or_default();
     let needs_attention =
-        get_property_bool(dbus, dest, path, ITEM_IFACE, "NeedsAttention").unwrap_or(false);
-    let icon_pixmap = get_property_pixmap(dbus, dest, path, ITEM_IFACE, "IconPixmap");
+        get_property_bool(dbus, &owner, path, ITEM_IFACE, "NeedsAttention").unwrap_or(false);
+    let icon_pixmap = get_property_pixmap(dbus, &owner, path, ITEM_IFACE, "IconPixmap");
 
     Ok(TrayItem {
         dest: dest.to_string(),
+        owner,
         path: path.to_string(),
         title,
         icon_name,
