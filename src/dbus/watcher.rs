@@ -42,24 +42,15 @@ pub enum ReloadKind {
 
 pub struct Watcher {
     items: Vec<TrayItem>,
-    loaded: bool,
 }
 
 impl Watcher {
     pub fn new() -> Self {
-        Self {
-            items: Vec::new(),
-            loaded: false,
-        }
+        Self { items: Vec::new() }
     }
 
     pub fn items(&self) -> &[TrayItem] {
         &self.items
-    }
-
-    #[allow(dead_code)]
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
     }
 
     pub fn subscribe(&mut self, dbus: &DBus) -> Result<(), String> {
@@ -74,7 +65,6 @@ impl Watcher {
             "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
         )?;
         self.reload_list(dbus)?;
-        self.loaded = true;
         Ok(())
     }
 

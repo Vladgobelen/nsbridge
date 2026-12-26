@@ -12,6 +12,8 @@ use std::sync::{OnceLock, RwLock};
 use nstk::img::png as nstk_png;
 use nstk::img::resize as nstk_resize;
 
+use crate::proc::find_appimage_mount_dir;
+
 /// Размер, в котором nsbridge хранит все иконки в кеше.
 pub const ICON_CACHE_SIZE: u32 = 64;
 
@@ -99,7 +101,7 @@ fn resolve_uncached(key: &str, exe_path: &str, class: &str) -> Option<PathBuf> {
     }
 
     if exe_path.to_lowercase().ends_with(".appimage") {
-        if let Some(mount_dir) = nstk::find_appimage_mount_dir(exe_path) {
+        if let Some(mount_dir) = find_appimage_mount_dir(exe_path) {
             if let Some((rgba, w, h)) = extract_from_appimage_mount(&mount_dir) {
                 return normalize_and_save(key, &rgba, w, h);
             }

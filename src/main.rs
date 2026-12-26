@@ -7,6 +7,7 @@ mod events;
 mod icons;
 mod ipc;
 mod kbd;
+mod proc;
 mod protocol;
 mod tray;
 mod window;

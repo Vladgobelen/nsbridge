@@ -11,17 +11,6 @@ pub enum BinaryKind {
     Unknown,
 }
 
-impl From<nstk::BinaryKind> for BinaryKind {
-    fn from(k: nstk::BinaryKind) -> Self {
-        match k {
-            nstk::BinaryKind::Native => BinaryKind::Native,
-            nstk::BinaryKind::Wine => BinaryKind::Wine,
-            nstk::BinaryKind::Flatpak => BinaryKind::Flatpak,
-            nstk::BinaryKind::Unknown => BinaryKind::Unknown,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub id: u32,

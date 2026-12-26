@@ -14,6 +14,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::icons;
+use crate::proc::resolve_exe;
 use crate::window::{BinaryKind, WindowInfo};
 
 pub use atoms::Atoms;
@@ -122,10 +123,7 @@ impl X11 {
         let (exe_path, kind) = match pid {
             Some(p) => pid_cache
                 .entry(p)
-                .or_insert_with(|| {
-                    let (exe, k) = nstk::resolve_exe(p);
-                    (exe, BinaryKind::from(k))
-                })
+                .or_insert_with(|| resolve_exe(p))
                 .clone(),
             None => (String::new(), BinaryKind::Unknown),
         };

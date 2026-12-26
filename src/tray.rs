@@ -45,11 +45,6 @@ impl TrayState {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn is_loaded(&self) -> bool {
-        self.watcher.is_loaded()
-    }
-
     pub fn handle_message(&mut self, dbus: &DBus, msg: &Message) -> bool {
         match self.watcher.classify(msg) {
             None => false,
@@ -167,7 +162,6 @@ impl TrayState {
         self.watcher.activate(dbus, dest, path, button, x, y)
     }
 
-    #[allow(dead_code)]
     pub fn items(&self) -> &[TrayItem] {
         self.watcher.items()
     }
