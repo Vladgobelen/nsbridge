@@ -28,6 +28,8 @@ pub struct WindowInfo {
     #[serde(default)]
     pub pid: Option<u32>,
     #[serde(default)]
+    pub app_key: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub class: String,
@@ -41,6 +43,8 @@ pub struct WindowInfo {
     pub is_active: bool,
     #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub skip_taskbar: bool,
     #[serde(default)]
     pub icon_path: Option<String>,
 }

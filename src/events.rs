@@ -203,6 +203,9 @@ impl BridgeState {
                 Ok(ClientMsg::Close { id }) => {
                     let _ = self.x11.close_window(id);
                 }
+                Ok(ClientMsg::SetSkipTaskbar { id, skip }) => {
+                    let _ = self.x11.set_skip_taskbar(id, skip);
+                }
                 Ok(ClientMsg::ResolveIcon { key }) => {
                     let path =
                         icons::resolve_icon_by_key(&key).map(|p| p.to_string_lossy().to_string());

@@ -18,6 +18,7 @@ pub enum ClientMsg {
     Toggle { id: u32 },
     Activate { id: u32 },
     Close { id: u32 },
+    SetSkipTaskbar { id: u32, skip: bool },
     TrayClick {
         dest: String,
         path: String,

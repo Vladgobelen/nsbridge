@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window,
+    ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::icons;
 use crate::window::{BinaryKind, WindowInfo};
@@ -65,9 +66,7 @@ impl X11 {
         }
 
         let states = self.prop_atoms(win, self.atoms.net_wm_state);
-        if states.contains(&self.atoms.net_wm_state_skip_taskbar)
-            || states.contains(&self.atoms.net_wm_state_skip_pager)
-        {
+        if states.contains(&self.atoms.net_wm_state_skip_pager) {
             return false;
         }
 
@@ -82,6 +81,20 @@ impl X11 {
         }
 
         types.contains(&self.atoms.net_wm_window_type_normal)
+    }
+
+    fn publish_app_key(&self, win: Window, app_key: &str) {
+        let current = self.prop_string(win, self.atoms.nsde_app_key);
+        if current.as_deref() == Some(app_key) {
+            return;
+        }
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            self.atoms.nsde_app_key,
+            self.atoms.utf8_string,
+            app_key.as_bytes(),
+        );
     }
 
     pub fn collect_single_window(
@@ -117,7 +130,18 @@ impl X11 {
             None => (String::new(), BinaryKind::Unknown),
         };
 
+        let app_key = if !exe_path.is_empty() {
+            exe_path.clone()
+        } else if !class.is_empty() {
+            format!("class:{class}")
+        } else {
+            format!("id:{win}")
+        };
+
+        self.publish_app_key(win, &app_key);
+
         let is_hidden = states.contains(&self.atoms.net_wm_state_hidden);
+        let skip_taskbar = states.contains(&self.atoms.net_wm_state_skip_taskbar);
         let is_active =
             states.contains(&self.atoms.net_wm_state_focused) || root_active == Some(win);
 
@@ -127,6 +151,7 @@ impl X11 {
         Some(WindowInfo {
             id: win,
             pid,
+            app_key,
             title,
             class,
             instance,
@@ -134,6 +159,7 @@ impl X11 {
             kind,
             is_active,
             is_hidden,
+            skip_taskbar,
             icon_path,
         })
     }
@@ -151,6 +177,7 @@ impl X11 {
                 windows.push(info);
             }
         }
+        let _ = self.conn.flush();
         windows
     }
 }

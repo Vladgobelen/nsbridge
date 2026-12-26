@@ -1,9 +1,11 @@
-//! Управление окнами EWMH/ICCCM (`activate`, `close`, `minimize`, `toggle`).
+//! Управление окнами EWMH/ICCCM (`activate`, `close`, `minimize`, `toggle`, `set_skip_taskbar`).
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, Window,
+    AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
+    Window,
 };
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::X11;
 
@@ -78,6 +80,45 @@ impl X11 {
         } else {
             self.activate_window(win)?;
         }
+        Ok(())
+    }
+
+    pub fn set_skip_taskbar(
+        &self,
+        win: Window,
+        skip: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut states = self.prop_atoms(win, self.atoms.net_wm_state);
+        let atom = self.atoms.net_wm_state_skip_taskbar;
+        if skip {
+            if !states.contains(&atom) {
+                states.push(atom);
+            }
+        } else {
+            states.retain(|&a| a != atom);
+        }
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atoms.net_wm_state,
+            AtomEnum::ATOM,
+            &states,
+        )?;
+
+        let action = if skip { 1u32 } else { 0u32 };
+        let ev = ClientMessageEvent::new(
+            32,
+            win,
+            self.atoms.net_wm_state,
+            ClientMessageData::from([action, atom, 0, 1, 0]),
+        );
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )?;
+        self.conn.flush()?;
         Ok(())
     }
 }

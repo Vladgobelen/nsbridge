@@ -34,6 +34,8 @@ pub struct Atoms {
     pub net_wm_window_type_dropdown_menu: u32,
     pub kde_net_wm_window_type_override: u32,
     pub wm_change_state: u32,
+    pub nsde_app_key: u32,
+    pub utf8_string: u32,
 }
 
 impl Atoms {
@@ -72,6 +74,8 @@ impl Atoms {
             net_wm_window_type_dropdown_menu: intern(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
             kde_net_wm_window_type_override: intern(b"_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")?,
             wm_change_state: intern(b"WM_CHANGE_STATE")?,
+            nsde_app_key: intern(b"_NSDE_APP_KEY")?,
+            utf8_string: intern(b"UTF8_STRING")?,
         })
     }
 }
