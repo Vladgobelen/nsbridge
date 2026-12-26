@@ -1,5 +1,6 @@
 //! Низкоуровневый D-Bus-клиент для nsbridge на базе `zbus` 6 (100% safe Rust).
 
+pub mod job_server;
 pub mod watcher;
 
 use std::collections::VecDeque;
@@ -21,6 +22,12 @@ impl DBus {
     pub fn session() -> Result<Self, String> {
         let conn = block_on(Connection::session())
             .map_err(|e| format!("session bus connect failed: {e}"))?;
+
+        if let Err(e) = block_on(job_server::register(&conn)) {
+            eprintln!("[dbus][job_server] register skipped: {e}");
+        } else {
+            eprintln!("[dbus][job_server] registered org.kde.JobViewServer");
+        }
 
         let (mut notify_tx, notify_rx) = UnixStream::pair()
             .map_err(|e| format!("UnixStream::pair failed: {e}"))?;
